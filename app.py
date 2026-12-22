@@ -27,6 +27,18 @@ def debt_answer(message):
     if message.get("type") != "text" or not isinstance(raw_text, str):
         return None
     query = normalize_name(raw_text)
+    payable_lookup = re.fullmatch(r"(?:كم (?:شك|شيك|شكات|شيكات|دفعة|دفعات)|دفعات|شيكات)\s+(.+)", query)
+    if payable_lookup:
+        try:
+            payables = json.loads(os.environ.get("PRINT_PAYABLES_JSON", "{}"))
+            if not isinstance(payables, dict):
+                raise ValueError("Invalid payable data")
+        except (ValueError, RecursionError):
+            return "سجل الدفعات المستحقة غير متاح حاليًا."
+        name = payable_lookup[1]
+        match = next((entry for supplier, entry in payables.items() if
+                      normalize_name(supplier).removeprefix("ال") == name.removeprefix("ال")), None)
+        return match or "لم أجد دفعات مستحقة بهذا الاسم."
     is_list = query in DEBT_LIST_REQUESTS
     lookup = re.fullmatch(r"(?:رصيد|دين|كم دين)\s*[:：]?\s+(.+)", query)
     source = os.environ.get("PRINT_DEBTS_JSON")
