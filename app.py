@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import re
+import unicodedata
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import URLError
 from urllib.parse import quote
@@ -11,6 +12,54 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 API_BASE = "https://messengeragent.dev/api/v1"
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
 REPLY_TEXT = "استلمت جاهز"
+DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
+
+
+def normalize_name(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = text.translate(str.maketrans("أإآى", "اااي")).replace("ـ", "")
+    text = "".join(char for char in text if unicodedata.category(char) != "Mn")
+    return " ".join(text.strip(" ؟?").split())
+
+
+def debt_answer(message):
+    raw_text = message.get("text")
+    if message.get("type") != "text" or not isinstance(raw_text, str):
+        return None
+    query = normalize_name(raw_text)
+    is_list = query in DEBT_LIST_REQUESTS
+    lookup = re.fullmatch(r"(?:رصيد|دين|كم دين)\s*[:：]?\s+(.+)", query)
+    source = os.environ.get("PRINT_DEBTS_JSON")
+    if not source:
+        return "سجل الديون غير متاح حاليًا." if is_list or lookup else None
+    try:
+        debts = json.loads(source)
+        if not isinstance(debts, dict) or not all(
+            name.strip() and type(balance) is int and balance >= 0
+            for name, balance in debts.items()
+        ):
+            raise ValueError("Invalid debt data")
+    except (ValueError, RecursionError):
+        return "سجل الديون غير متاح حاليًا." if is_list or lookup else None
+
+    if is_list:
+        open_debts = [(name, balance) for name, balance in debts.items() if balance > 0]
+        lines = ["مطبعة السلام | قائمة المديونين"]
+        lines.extend(f"{name} — {balance:,} ₪" for name, balance in open_debts)
+        lines.append(f"الإجمالي — {sum(balance for _, balance in open_debts):,} ₪")
+        response = "\n".join(lines)
+        if len(response) > 4000:
+            return "القائمة طويلة. اطلب رصيد زبون بالاسم."
+        return response
+
+    wanted = lookup[1] if lookup else query
+    matches = [(name, balance) for name, balance in debts.items() if normalize_name(name) == wanted]
+    if len(matches) == 1:
+        name, balance = matches[0]
+        return f"{name} — الرصيد المتبقي {balance:,} ₪"
+    if matches:
+        return "يوجد أكثر من سجل لهذا الاسم."
+    return "لم أجد الاسم. أرسل اسم الزبون الكامل كما يظهر في القائمة." if lookup else None
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -35,14 +84,14 @@ def direct_sender(message):
     return phone
 
 
-def send_reply(api_key, account_id, chat_id, message_id):
+def send_reply(api_key, account_id, chat_id, message_id, text):
     identity = json.dumps([account_id, chat_id, message_id], separators=(",", ":"))
     key = "print-reply-" + hashlib.sha256(identity.encode()).hexdigest()
     account = quote(account_id, safe="")
     chat = quote(chat_id, safe="")
     request = Request(
         f"{API_BASE}/accounts/{account}/conversations/{chat}/messages",
-        data=json.dumps({"text": REPLY_TEXT}, ensure_ascii=False).encode("utf-8"),
+        data=json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -125,7 +174,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            sent = send_reply(api_key, account_id, message["conversationId"], message_id)
+            answer = debt_answer(message)
+            reply = answer or REPLY_TEXT
+            sent = send_reply(
+                api_key, account_id, message["conversationId"], message_id, reply
+            )
         except (URLError, OSError) as error:
             self.log_error("Reply failed (upstream status %s)", getattr(error, "code", "unavailable"))
             sent = False
