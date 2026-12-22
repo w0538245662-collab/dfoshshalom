@@ -13,6 +13,7 @@ API_BASE = "https://messengeragent.dev/api/v1"
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
 REPLY_TEXT = "استلمت جاهز"
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
+PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
 
 
 def normalize_name(text):
@@ -22,12 +23,47 @@ def normalize_name(text):
     return " ".join(text.strip(" ؟?").split())
 
 
+def one_typo(left, right):
+    if min(len(left), len(right)) < 5 or abs(len(left) - len(right)) > 1:
+        return False
+    if len(left) > len(right):
+        left, right = right, left
+    for index, (first, second) in enumerate(zip(left, right)):
+        if first != second:
+            if len(left) != len(right):
+                return left[index:] == right[index + 1:]
+            return (
+                left[index + 1:] == right[index + 1:]
+                or left[index:index + 2] == right[index:index + 2][::-1]
+                and left[index + 2:] == right[index + 2:]
+            )
+    return len(left) != len(right)
+
+
+def name_matches(query, names, *, allow_suffix=False, strip_article=False):
+    exact = []
+    near = []
+    for original in names:
+        name = normalize_name(original)
+        candidate = query
+        if allow_suffix:
+            candidate = " ".join(query.split()[:len(name.split())])
+        if strip_article:
+            name = name.removeprefix("ال")
+            candidate = candidate.removeprefix("ال")
+        if name == candidate:
+            exact.append(original)
+        elif one_typo(name, candidate):
+            near.append(original)
+    return exact or near
+
+
 def debt_answer(message):
     raw_text = message.get("text")
     if message.get("type") != "text" or not isinstance(raw_text, str):
         return None
     query = normalize_name(raw_text)
-    payable_lookup = re.fullmatch(r"(?:كم )?(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)", query)
+    payable_lookup = PAYABLE_REQUEST.search(query)
     payable_source = os.environ.get("PRINT_PAYABLES_JSON")
     if payable_lookup or payable_source:
         try:
@@ -39,10 +75,12 @@ def debt_answer(message):
             if payable_lookup:
                 return "سجل الدفعات المستحقة غير متاح حاليًا."
         name = payable_lookup[1] if payable_lookup else query
-        match = next((entry for supplier, entry in payables.items() if
-                      normalize_name(supplier).removeprefix("ال") == name.removeprefix("ال")), None)
-        if isinstance(match, str):
-            return match
+        suppliers = name_matches(name, payables, allow_suffix=bool(payable_lookup), strip_article=True)
+        answers = {payables[supplier] for supplier in suppliers if isinstance(payables[supplier], str)}
+        if len(answers) == 1:
+            return answers.pop()
+        if answers:
+            return "وجدت أكثر من اسم قريب. أرسل اسم المستفيد الكامل."
         if payable_lookup:
             return "لم أجد دفعات مستحقة بهذا الاسم."
     is_list = query in DEBT_LIST_REQUESTS
@@ -71,12 +109,12 @@ def debt_answer(message):
         return response
 
     wanted = lookup[1] if lookup else query
-    matches = [(name, balance) for name, balance in debts.items() if normalize_name(name) == wanted]
+    matches = name_matches(wanted, debts)
     if len(matches) == 1:
-        name, balance = matches[0]
-        return f"{name} — الرصيد المتبقي {balance:,} ₪"
+        name = matches[0]
+        return f"{name} — الرصيد المتبقي {debts[name]:,} ₪"
     if matches:
-        return "يوجد أكثر من سجل لهذا الاسم."
+        return "وجدت أكثر من اسم قريب. أرسل اسم الزبون الكامل."
     return "لم أجد الاسم. أرسل اسم الزبون الكامل كما يظهر في القائمة." if lookup else None
 
 
