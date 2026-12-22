@@ -5,11 +5,14 @@ import os
 import re
 import unicodedata
 from datetime import datetime
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
+
+from ledger import Entry, LedgerUnavailable, SheetLedger, parse_command, project
 
 API_BASE = "https://messengeragent.dev/api/v1"
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
@@ -21,6 +24,13 @@ MONTHLY_PAYABLES = re.compile(
     r"(?=.*(?:هذا الشهر|هالشهر))(?=.*(?:ادفع|ندفع|مستحق|دفعات|شكات|شيكات)).+"
 )
 DEBT_TOTAL_REQUEST = re.compile(r"(?:كم\s+)?(?:اجمالي|مجموع|كل)\s+(?:الديون|الديونات|ديون المديونين)")
+LEDGER_HELP = (
+    "للتسجيل، استخدم إحدى الصيغ:\n"
+    "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
+    "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
+    "شغل جديد | الاسم | التفاصيل | السعر | تاريخ التسليم (اختياري)\n"
+    "تسجيل سعر | البند | المبلغ"
+)
 
 
 def normalize_name(text):
@@ -87,7 +97,7 @@ def monthly_payables(payables, today):
     return "\n".join(result)
 
 
-def debt_answer(message):
+def debt_answer(message, balances=None):
     raw_text = message.get("text")
     if message.get("type") != "text" or not isinstance(raw_text, str):
         return None
@@ -125,11 +135,8 @@ def debt_answer(message):
         r"(?:رصيد|دين|كم دين|كم حساب|كم المبلغ على|(?:قديش|كم|ديش) (?:ظل|بقي|باقي) على)\s*[:：]?\s+(.+)",
         query,
     )
-    source = os.environ.get("PRINT_DEBTS_JSON")
-    if not source:
-        return "سجل الديون غير متاح حاليًا." if is_list or is_debt_total or lookup else None
     try:
-        debts = json.loads(source)
+        debts = balances if balances is not None else json.loads(os.environ.get("PRINT_DEBTS_JSON", "{}"))
         if not isinstance(debts, dict) or not all(
             name.strip() and type(balance) is int and balance >= 0
             for name, balance in debts.items()
@@ -161,6 +168,91 @@ def debt_answer(message):
     if matches:
         return "وجدت أكثر من اسم قريب. أرسل اسم الزبون الكامل."
     return "لم أجد الاسم. أرسل اسم الزبون الكامل كما يظهر في القائمة." if lookup else None
+
+
+@lru_cache(maxsize=1)
+def sheet_ledger(spreadsheet_id):
+    return SheetLedger(spreadsheet_id)
+
+
+def ledger_reply(message, event_key, sender):
+    text = message.get("text")
+    if message.get("type") != "text" or not isinstance(text, str):
+        return None, None
+    query = normalize_name(text)
+    if query == "طريقة التسجيل":
+        return LEDGER_HELP, None
+    try:
+        command = parse_command(text, normalize_name)
+    except ValueError as error:
+        return str(error), None
+
+    spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
+    if not spreadsheet_id:
+        return ("التسجيل الدائم غير متاح حاليًا." if command else None), None
+    ledger = sheet_ledger(spreadsheet_id)
+    entries = ledger.read()
+    view = project(entries, normalize_name)
+    if command:
+        kind, name, amount, detail, due, natural_payment = command
+        existing = view["balances"].get(normalize_name(name))
+        if event_key not in view["results"]:
+            if kind == "customer" and existing:
+                return f"{existing[0]} مسجّل مسبقًا.", None
+            if not existing and (natural_payment or kind in {"customer", "debt", "receipt", "check"}):
+                close = name_matches(normalize_name(name), [item[0] for item in view["balances"].values()])
+                if close or natural_payment:
+                    return ("أرسل اسم الزبون الكامل كما هو مسجّل، "
+                            "أو استخدم «مقبوض | الاسم | المبلغ» لتسجيل قبض جديد."), None
+            if existing:
+                name = existing[0]
+            day = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+            ledger.append(Entry(event_key, day, kind, name, amount, detail, due, sender))
+            view = project(ledger.read(), normalize_name)
+        saved_name, previous, balance = view["results"][event_key]
+        if kind == "receipt":
+            reply = (f"{saved_name} — الرصيد قبل القبض: {previous:,} ₪. "
+                     f"المقبوض المسجّل: {amount:,} ₪. المتبقي: {balance:,} ₪.")
+            if amount > previous:
+                reply += f" المبلغ غير المخصّص لدين: {amount - previous:,} ₪."
+            return reply, None
+        if kind == "debt":
+            return f"{saved_name} — سُجّل دين بقيمة {amount:,} ₪. الرصيد المتبقي {balance:,} ₪.", None
+        if kind == "check":
+            return f"سُجّل شيك مستلم باسم {saved_name} بقيمة {amount:,} ₪، بانتظار التحصيل.", None
+        if kind == "job":
+            return f"سُجّل طلب شغل باسم {saved_name} بسعر {amount:,} ₪.", None
+        if kind == "price":
+            return f"سُجّل سعر {name}: {amount:,} ₪.", None
+        return f"سُجّل الزبون {saved_name}.", None
+
+    if query in {"كم دخل", "المقبوضات", "اجمالي المقبوضات", "كم المقبوضات"}:
+        return f"إجمالي المقبوضات المسجّلة: {sum(r.amount for r in view['receipts']):,} ₪.", None
+    if query in {"الشيكات المستلمة", "الشكات المستلمة", "شيكات مستلمة"}:
+        checks = view["checks"]
+        if not checks:
+            return "لا توجد شيكات مستلمة مسجّلة.", None
+        return "الشيكات المستلمة بانتظار التحصيل:\n" + "\n".join(
+            f"{row.name} — {row.amount:,} ₪" for row in checks[-25:]
+        ), None
+    price = re.fullmatch(r"(?:كم سعر|سعر)\s+(.+)", query)
+    if price:
+        matches = name_matches(price[1], [entry.name for entry in view["prices"].values()])
+        if len(matches) == 1:
+            entry = view["prices"][normalize_name(matches[0])]
+            return f"{entry.name} — السعر المسجّل: {entry.amount:,} ₪.", None
+        return "حدّد اسم البند المسجّل لعرض سعره.", None
+    job = re.fullmatch(r"(?:شغل|طلبات|طلب)\s+(.+)", query)
+    if job:
+        matches = name_matches(job[1], list(dict.fromkeys(entry.name for entry in view["jobs"])))
+        if len(matches) == 1:
+            records = [entry for entry in view["jobs"] if entry.name == matches[0]]
+            return "\n".join(
+                f"{row.name} — {row.detail} — {row.amount:,} ₪" + (f" — التسليم {row.due}" if row.due else "")
+                for row in records[-5:]
+            ), None
+        return "لم أجد طلبًا بهذا الاسم. اكتب اسم الزبون الكامل.", None
+    return None, dict(view["balances"].values())
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -256,6 +348,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         message = event.get("message")
+        sender = direct_sender(message) if isinstance(message, dict) else None
         if (
             event.get("type") != "message.received"
             or event.get("channel") != "whatsapp"
@@ -263,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
             or not isinstance(message, dict)
             or message.get("direction") != "inbound"
             or message.get("fromMe") is not False
-            or direct_sender(message) not in ALLOWED_SENDERS
+            or sender not in ALLOWED_SENDERS
         ):
             self.send_response(204)
             self.end_headers()
@@ -274,7 +367,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
-        reply = debt_answer(message)
+        event_key = hashlib.sha256(
+            json.dumps([account_id, message["conversationId"], message_id]).encode()
+        ).hexdigest()
+        try:
+            reply, balances = ledger_reply(message, event_key, sender)
+        except LedgerUnavailable:
+            self.log_error("Print ledger unavailable")
+            self.send_error(503)
+            return
+        if reply is None:
+            reply = debt_answer(message, balances)
         if reply is None and message.get("type") == "text" and isinstance(message.get("text"), str):
             reply = ("لم أجد جوابًا لهذا الطلب في البيانات المسجّلة. "
                      "اكتب اسم الزبون أو المورد، أو حدّد نوع المعلومة المطلوبة.")
@@ -299,4 +402,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
+    if spreadsheet_id:
+        try:
+            records = sheet_ledger(spreadsheet_id).read()
+            print(f"Print ledger ready ({len(records)} structured records)", flush=True)
+        except LedgerUnavailable:
+            print("Print ledger unavailable at startup", flush=True)
     HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), Handler).serve_forever()

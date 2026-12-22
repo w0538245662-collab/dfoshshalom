@@ -1,0 +1,2 @@
+google-api-python-client>=2.160,<3
+tzdata>=2025.1

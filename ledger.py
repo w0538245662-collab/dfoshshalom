@@ -1,0 +1,167 @@
+"""Durable structured print-shop records backed by the existing Google Sheet."""
+
+import os
+import re
+from dataclasses import astuple, dataclass
+from datetime import date
+
+TAB = "'حركات المطبعة'"
+OPERATIONS = {
+    "زبون جديد": "customer",
+    "دين جديد": "debt",
+    "مقبوض": "receipt",
+    "دفعة مستلمة": "receipt",
+    "شيك مستلم": "check",
+    "شغل جديد": "job",
+    "طلب جديد": "job",
+    "تسجيل سعر": "price",
+}
+AMOUNT = re.compile(r"([0-9٠-٩۰-۹]+|[0-9٠-٩۰-۹]{1,3}(?:[,٬][0-9٠-٩۰-۹]{3})+)(?:\s*(?:₪|شيكل|شكل))?")
+PAYMENT = re.compile(r"(.+?)\s+(?:دفع|دافع|دافِع)\s+(.+)")
+
+
+class LedgerUnavailable(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Entry:
+    key: str
+    day: str
+    kind: str
+    name: str
+    amount: int
+    detail: str = ""
+    due: str = ""
+    source: str = ""
+
+
+def parse_amount(value):
+    match = AMOUNT.fullmatch(value.strip())
+    if not match:
+        raise ValueError("اكتب المبلغ بالأرقام بالشيكل.")
+    amount = int(match[1].replace(",", "").replace("٬", ""))
+    if not 0 < amount <= 100_000_000:
+        raise ValueError("أدخل مبلغًا موجبًا بالشيكل.")
+    return amount
+
+
+def parse_command(text, normalize):
+    parts = [part.strip() for part in text.split("|")]
+    prefix = normalize(parts[0])
+    kind = OPERATIONS.get(prefix)
+    if kind is None:
+        payment = PAYMENT.fullmatch(text.strip().rstrip("."))
+        if payment and AMOUNT.fullmatch(payment[2]):
+            name = payment[1].strip()
+            if not 2 <= len(name) <= 120:
+                raise ValueError("اكتب اسم الزبون الكامل.")
+            return ("receipt", name, parse_amount(payment[2]), "", "", True)
+        return None
+    if len(parts) < 2 or not 2 <= len(parts[1]) <= 120:
+        raise ValueError("اكتب الاسم بعد علامة |.")
+    name = parts[1]
+    if kind == "customer" and len(parts) == 2:
+        return kind, name, 0, "", "", False
+    if kind in {"debt", "receipt", "check", "price"} and len(parts) == 3:
+        return kind, name, parse_amount(parts[2]), "", "", False
+    if kind == "job" and len(parts) in {4, 5} and 1 <= len(parts[2]) <= 500:
+        due = ""
+        if len(parts) == 5:
+            try:
+                due = date.fromisoformat(parts[4]).isoformat()
+            except ValueError as error:
+                raise ValueError("اكتب تاريخ التسليم بصيغة سنة-شهر-يوم.") from error
+        return kind, name, parse_amount(parts[3]), parts[2], due, False
+    raise ValueError("البيانات ناقصة. اكتب «طريقة التسجيل» لعرض الصيغ.")
+
+
+def project(entries, normalize):
+    balances = {}
+    results = {}
+    receipts = []
+    checks = []
+    jobs = []
+    prices = {}
+    for entry in entries:
+        if entry.key in results:
+            continue
+        key = normalize(entry.name)
+        existing_name, previous = balances.get(key, (entry.name, 0))
+        balance = previous
+        if entry.kind == "opening":
+            balance = entry.amount
+        if entry.kind == "debt":
+            balance += entry.amount
+        if entry.kind == "receipt":
+            balance = max(0, previous - entry.amount)
+        if entry.kind in {"receipt", "historical_receipt"}:
+            receipts.append(entry)
+        if entry.kind == "check":
+            checks.append(entry)
+        if entry.kind == "job":
+            jobs.append(entry)
+        if entry.kind == "price":
+            prices[key] = entry
+        if entry.kind in {"opening", "customer", "debt", "receipt", "check", "job"}:
+            balances[key] = (existing_name, balance)
+        results[entry.key] = (existing_name, previous, balance)
+    return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs,
+                prices=prices, results=results)
+
+
+class SheetLedger:
+    def __init__(self, spreadsheet_id):
+        self.spreadsheet_id = spreadsheet_id
+        self.service = None
+
+    def values(self):
+        if self.service is None:
+            import google_auth_httplib2
+            import httplib2
+            from google.oauth2 import service_account
+            from googleapiclient.discovery import build
+
+            credentials = service_account.Credentials.from_service_account_file(
+                os.environ.get("PRINT_LEDGER_CREDENTIALS_FILE", "/etc/secrets/google-credentials.json"),
+                scopes=["https://www.googleapis.com/auth/spreadsheets"],
+            )
+            http = google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http(timeout=8))
+            self.service = build("sheets", "v4", http=http, cache_discovery=False)
+        return self.service.spreadsheets().values()
+
+    def read(self):
+        try:
+            response = self.values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{TAB}!A2:H",
+                valueRenderOption="UNFORMATTED_VALUE",
+            ).execute()
+            entries = []
+            for row in response.get("values", []):
+                if not row:
+                    continue
+                fields = row + [""] * (8 - len(row))
+                key, day, kind, name, amount, detail, due, source = fields
+                if not all(isinstance(field, str) for field in (key, day, kind, name, detail, due, source)):
+                    raise ValueError("Invalid ledger row")
+                if not key or not name or type(amount) is not int or amount < 0:
+                    raise ValueError("Invalid ledger row")
+                entries.append(Entry(key, day, kind, name, amount, detail, due, source))
+            if not any(entry.kind == "opening" for entry in entries):
+                raise ValueError("Opening balances unavailable")
+            return entries
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def append(self, entry):
+        try:
+            self.values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{TAB}!A:H",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [list(astuple(entry))]},
+            ).execute()
+        except Exception as error:
+            raise LedgerUnavailable from error
