@@ -11,7 +11,6 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API_BASE = "https://messengeragent.dev/api/v1"
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
-REPLY_TEXT = "استلمت جاهز"
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
 
@@ -229,9 +228,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
+        reply = debt_answer(message)
+        if reply is None:
+            self.send_response(204)
+            self.end_headers()
+            return
+
         try:
-            answer = debt_answer(message)
-            reply = answer or REPLY_TEXT
             sent = send_reply(
                 api_key, account_id, message["conversationId"], message_id, reply
             )
