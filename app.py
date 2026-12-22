@@ -39,7 +39,7 @@ def one_typo(left, right):
     return len(left) != len(right)
 
 
-def name_matches(query, names, *, allow_suffix=False, strip_article=False):
+def name_matches(query, names, *, allow_suffix=False, partial_name=False, strip_article=False):
     exact = []
     near = []
     for original in names:
@@ -50,6 +50,8 @@ def name_matches(query, names, *, allow_suffix=False, strip_article=False):
         if strip_article:
             name = name.removeprefix("ال")
             candidate = candidate.removeprefix("ال")
+        if partial_name and " " in candidate:
+            name = " ".join(name.split()[-len(candidate.split()):])
         if name == candidate:
             exact.append(original)
         elif one_typo(name, candidate):
@@ -83,7 +85,10 @@ def debt_answer(message):
         if payable_lookup:
             return "لم أجد دفعات مستحقة بهذا الاسم."
     is_list = query in DEBT_LIST_REQUESTS
-    lookup = re.fullmatch(r"(?:رصيد|دين|كم دين)\s*[:：]?\s+(.+)", query)
+    lookup = re.fullmatch(
+        r"(?:رصيد|دين|كم دين|كم حساب|(?:قديش|كم|ديش) (?:ظل|بقي|باقي) على)\s*[:：]?\s+(.+)",
+        query,
+    )
     source = os.environ.get("PRINT_DEBTS_JSON")
     if not source:
         return "سجل الديون غير متاح حاليًا." if is_list or lookup else None
@@ -109,6 +114,8 @@ def debt_answer(message):
 
     wanted = lookup[1] if lookup else query
     matches = name_matches(wanted, debts)
+    if not matches and lookup:
+        matches = name_matches(wanted, debts, partial_name=True)
     if len(matches) == 1:
         name = matches[0]
         return f"{name} — الرصيد المتبقي {debts[name]:,} ₪"
