@@ -6,6 +6,7 @@ from dataclasses import astuple, dataclass
 from datetime import date
 
 TAB = "'حركات المطبعة'"
+MENU_TAB = "'منيو المطبعة'"
 OPERATIONS = {
     "زبون جديد": "customer",
     "دين جديد": "debt",
@@ -162,6 +163,28 @@ class SheetLedger:
                 valueInputOption="RAW",
                 insertDataOption="INSERT_ROWS",
                 body={"values": [list(astuple(entry))]},
+            ).execute()
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def menu(self):
+        try:
+            return self.values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{MENU_TAB}!A2:F",
+                valueRenderOption="UNFORMATTED_VALUE",
+            ).execute().get("values", [])
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def append_product(self, name, unit, amount):
+        try:
+            self.values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{MENU_TAB}!A:F",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [[name, unit, amount, "", "", "غير شامل التركيب"]]},
             ).execute()
         except Exception as error:
             raise LedgerUnavailable from error

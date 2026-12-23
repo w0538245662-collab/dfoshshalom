@@ -13,7 +13,7 @@ from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from ledger import Entry, LedgerUnavailable, SheetLedger, parse_command, project
+from ledger import Entry, LedgerUnavailable, SheetLedger, parse_amount, parse_command, project
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
@@ -31,7 +31,7 @@ LEDGER_HELP = (
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
     "شغل جديد | الاسم | التفاصيل | السعر | تاريخ التسليم (اختياري)\n"
-    "تسجيل سعر | البند | المبلغ"
+    "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
 )
 
 
@@ -190,9 +190,27 @@ def ledger_reply(message, event_key, sender):
         return str(error), None
 
     spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
+    parts = [field.strip() for field in text.split("|")]
+    adding_product = normalize_name(parts[0]) == "منتج جديد"
     if not spreadsheet_id:
-        return ("التسجيل الدائم غير متاح حاليًا." if command else None), None
+        return ("التسجيل الدائم غير متاح حاليًا." if command or adding_product else None), None
     ledger = sheet_ledger(spreadsheet_id)
+    if adding_product:
+        if len(parts) != 4 or not 2 <= len(parts[1]) <= 120 or not 1 <= len(parts[2]) <= 45:
+            return "اكتب: منتج جديد | الاسم | الوحدة | السعر", None
+        _, name, unit, raw_amount = parts
+        try:
+            amount = parse_amount(raw_amount)
+        except ValueError as error:
+            return str(error), None
+        for row in ledger.menu():
+            if len(row) >= 3 and isinstance(row[0], str) and normalize_name(row[0]) == normalize_name(name):
+                if isinstance(row[1], str) and normalize_name(row[1]) == normalize_name(unit) and row[2] == amount:
+                    return f"{row[0]} في المنيو بسعر {amount:,} ₪ لكل {row[1]}، بدون تركيب.", None
+                return f"{row[0]} موجود في المنيو بتفاصيل مختلفة. راجع السعر والوحدة قبل التعديل.", None
+        ledger.append_product(name, unit, amount)
+        return f"{name} في المنيو بسعر {amount:,} ₪ لكل {unit}، بدون تركيب.", None
+
     entries = ledger.read()
     view = project(entries, normalize_name)
     if command:
@@ -239,6 +257,13 @@ def ledger_reply(message, event_key, sender):
         ), None
     price = re.fullmatch(r"(?:كم سعر|سعر)\s+(.+)", query)
     if price:
+        products = {row[0]: row for row in ledger.menu() if len(row) >= 3 and type(row[2]) is int}
+        menu_matches = name_matches(price[1], products)
+        if len(menu_matches) == 1:
+            name, unit, amount, *_ = products[menu_matches[0]]
+            return f"{name} — {amount:,} ₪ لكل {unit}، بدون تركيب.", None
+        if menu_matches:
+            return "وجدت أكثر من منتج بهذا الاسم. اكتب الاسم الكامل من المنيو.", None
         matches = name_matches(price[1], [entry.name for entry in view["prices"].values()])
         if len(matches) == 1:
             entry = view["prices"][normalize_name(matches[0])]
