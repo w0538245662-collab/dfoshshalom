@@ -3,11 +3,12 @@ import hmac
 import json
 import os
 import re
+import time
 import unicodedata
 from datetime import datetime
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
@@ -15,6 +16,7 @@ from zoneinfo import ZoneInfo
 from ledger import Entry, LedgerUnavailable, SheetLedger, parse_command, project
 
 API_BASE = "https://messengeragent.dev/api/v1"
+send_blocked_until = 0.0
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
@@ -278,6 +280,9 @@ def direct_sender(message):
 
 
 def send_reply(api_key, account_id, chat_id, message_id, text):
+    global send_blocked_until
+    if time.monotonic() < send_blocked_until:
+        return False
     identity = json.dumps([account_id, chat_id, message_id], separators=(",", ":"))
     key = "print-reply-" + hashlib.sha256(identity.encode()).hexdigest()
     account = quote(account_id, safe="")
@@ -292,8 +297,23 @@ def send_reply(api_key, account_id, chat_id, message_id, text):
         },
         method="POST",
     )
-    with build_opener(NoRedirect).open(request, timeout=8) as response:
-        return response.status == 201
+    try:
+        with build_opener(NoRedirect).open(request, timeout=8) as response:
+            return response.status == 201
+    except HTTPError as error:
+        with error:
+            if error.code == 429:
+                retry_after = error.headers.get("Retry-After", "").strip()
+                seconds = int(retry_after) if re.fullmatch(r"[0-9]{1,9}", retry_after) else 60
+                send_blocked_until = time.monotonic() + max(1, seconds)
+            elif error.code == 409:
+                try:
+                    problem = json.loads(error.read(4096))
+                except (ValueError, OSError):
+                    problem = None
+                if isinstance(problem, dict) and problem.get("code") == "account_not_ready":
+                    send_blocked_until = time.monotonic() + 300
+            raise
 
 
 class Handler(BaseHTTPRequestHandler):
