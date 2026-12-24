@@ -10,17 +10,18 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import JOB_STATUSES, Entry, describe, job_line, open_jobs, project
+from ledger import (JOB_STATUSES, Entry, describe, job_line, open_jobs, order_entries, project)
+from orders import collection_list, find_order, refusal
 
 MODEL = "claude-opus-5-6"
 MAX_TURNS = 6
 HISTORY_MESSAGES = 12
 RECENT_ENTRIES = 150
 REPLY_LIMIT = 4000
-CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "job"}
+CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "order"}
 KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
-    "job": "طلب شغل", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون",
+    "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -35,7 +36,10 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 حفظ البيانات:
 - كل معلومة جديدة عن المطبعة يرسلها المسؤول احفظها فورًا بالأداة المناسبة، دون طلب إذن، ما دامت واضحة. إذا احتوت الرسالة على عدة معلومات فاحفظها كلها.
 - السؤال ليس معلومة للحفظ. «فلان دفع 100؟» سؤال، و«فلان دفع 100» معلومة.
-- save_record للزبائن والديون والمقبوضات والشيكات المستلمة وطلبات الشغل والأسعار. add_product لصنف جديد في المنيو. set_job_status لتغيير حالة شغل مسجّل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. save_note لأي معلومة أخرى مفيدة، مثل موعد أو توضيح أن اسمين لجهة واحدة.
+- save_record للزبائن والديون والمقبوضات والشيكات المستلمة والأسعار. open_order لفتح بطاقة طلب شغل جديد. add_product لصنف جديد في المنيو. set_job_status لنقل الطلب بين المراحل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. set_payment_date لموعد وعد به زبون عليه دين، مع سبب التأخير إن ذُكر. save_note لأي معلومة أخرى مفيدة، مثل توضيح أن اسمين لجهة واحدة.
+- كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
+- مراحل الطلب: جديد، ثم تصميم (عند المصمم)، ثم تنفيذ (على الماكينات)، ثم جاهز، ثم تم التسليم. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة.
+- إذا كانت الدفعة عن طلب محدد فضع رقمه في order_number. إذا كان على الزبون أكثر من طلب غير مدفوع ولم يتضح أيها المقصود فاسأل.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
 - إذا كان الاسم غير مسجّل، فلا تضع new_customer=true إلا إذا قال المسؤول إنه زبون جديد أو أكّد ذلك. غير ذلك اسأل أولًا.
 - «باقي عليه كذا» لزبون مسجّل يصف رصيده وليس دينًا إضافيًا. قارنه بالرصيد، وإذا اختلف فاسأل هل هو دين إضافي أم تصحيح.
@@ -57,20 +61,37 @@ def tool(name, description, properties):
 TEXT = {"type": "string"}
 TOOLS = [
     tool("save_record", "يحفظ حركة واحدة في سجل المطبعة.", {
-        "kind": {"type": "string", "enum": ["customer", "debt", "receipt", "check", "job", "price"],
+        "kind": {"type": "string", "enum": ["customer", "debt", "receipt", "check", "price"],
                  "description": "customer زبون بلا مبلغ، debt دين على زبون، receipt مبلغ دفعه زبون، "
-                                "check شيك مستلم، job طلب شغل، price سعر بند"},
+                                "check شيك مستلم، price سعر بند"},
         "name": {**TEXT, "description": "اسم الزبون الكامل كما هو مسجّل، أو اسم البند للسعر"},
         "amount": {"type": "integer", "description": "المبلغ بالشيكل، أو 0 مع customer"},
-        "detail": {**TEXT, "description": "تفاصيل الطلب أو الحركة، أو نص فارغ. مطلوب مع job"},
-        "due": {**TEXT, "description": "تاريخ التسليم أو الاستحقاق YYYY-MM-DD، أو نص فارغ"},
+        "detail": {**TEXT, "description": "تفاصيل الحركة، أو نص فارغ"},
+        "due": {**TEXT, "description": "تاريخ الاستحقاق YYYY-MM-DD، أو نص فارغ"},
+        "new_customer": {"type": "boolean",
+                         "description": "true فقط إذا صرّح المسؤول أنه زبون جديد أو أكّد ذلك"},
+        "order_number": {"type": "integer",
+                         "description": "مع receipt: رقم الطلب الذي دُفع عنه، أو 0. ومع غيره 0"},
+    }),
+    tool("open_order", "يفتح بطاقة طلب شغل جديد ويضيف سعره إلى رصيد الزبون.", {
+        "name": {**TEXT, "description": "اسم الزبون الكامل كما هو مسجّل"},
+        "work": {**TEXT, "description": "وصف الشغل: النوع والمقاس والكمية"},
+        "price": {"type": "integer", "description": "السعر الكامل بالشيكل"},
+        "deposit": {"type": "integer", "description": "العربون المقبوض الآن، أو 0"},
+        "due": {**TEXT, "description": "موعد التسليم YYYY-MM-DD، أو نص فارغ"},
         "new_customer": {"type": "boolean",
                          "description": "true فقط إذا صرّح المسؤول أنه زبون جديد أو أكّد ذلك"},
     }),
-    tool("set_job_status", "يغيّر حالة طلب شغل مسجّل.", {
+    tool("set_job_status", "ينقل طلبًا مسجّلًا إلى مرحلة أخرى.", {
+        "order_number": {"type": "integer", "description": "رقم الطلب، أو 0 لشغل قديم بلا رقم"},
         "name": {**TEXT, "description": "اسم الزبون كما هو مسجّل"},
-        "job_detail": {**TEXT, "description": "تفاصيل الشغل كما هي مسجّلة حرفيًا"},
+        "job_detail": {**TEXT, "description": "لشغل قديم بلا رقم: تفاصيله كما هي مسجّلة حرفيًا. غير ذلك نص فارغ"},
         "status": {"type": "string", "enum": list(JOB_STATUSES)},
+    }),
+    tool("set_payment_date", "يسجّل الموعد الذي سيدفع فيه زبون دينه، ويحل محل الموعد السابق.", {
+        "name": {**TEXT, "description": "اسم الزبون كما هو مسجّل"},
+        "day": {**TEXT, "description": "موعد الدفع YYYY-MM-DD"},
+        "reason": {**TEXT, "description": "سبب التأخير، أو نص فارغ"},
     }),
     tool("set_balance", "يصحّح رصيد زبون مسجّل بعد طلب صريح من المسؤول.", {
         "name": TEXT,
@@ -157,26 +178,48 @@ class Session:
             self.saved.append(line)
         return "حُفظ. التأكيد الذي سيظهر للمسؤول: " + line
 
-    def write(self, entry):
-        self.ledger.append(entry)
+    def write(self, entry, *more):
+        self.ledger.append(entry, *more)
         result = project(self.ledger.read(), self.normalize)["results"].get(entry.key)
         if result is None:
             raise ValueError("لم يظهر السجل بعد الحفظ. أخبر المسؤول أن الحفظ غير مؤكد.")
         return self.confirm(describe(entry, result))
 
-    def save_record(self, kind, name, amount, detail, due, new_customer):
+    def customer(self, view, name, new_customer, creating=False):
+        """Return the registered spelling, or the new name when the sender confirmed it is new."""
+        existing = view["balances"].get(self.normalize(name))
+        if existing:
+            if new_customer or creating:
+                raise ValueError(f"{existing[0]} مسجّل مسبقًا والرصيد المتبقي {existing[1]} شيكل. لم يُحفظ شيء. "
+                                 "اسأل: هل المبلغ دين إضافي أم وصف للرصيد نفسه؟")
+            return existing[0]
+        close = self.match(self.normalize(name), [item[0] for item in view["balances"].values()])
+        if close:
+            raise ValueError(f"يوجد اسم قريب مسجّل: {'، '.join(close)}. لم يُحفظ شيء. "
+                             "اسأل أيهما المقصود، واطلب اسمًا يميّز الزبون الجديد.")
+        if not new_customer:
+            raise ValueError(f"«{name}» غير مسجّل. لم يُحفظ شيء. اسأل هل هو زبون جديد.")
+        return name
+
+    def due_date(self, value):
+        try:
+            return date.fromisoformat(value).isoformat() if value else ""
+        except ValueError as error:
+            raise ValueError("اكتب التاريخ بصيغة سنة-شهر-يوم.") from error
+
+    def save_record(self, kind, name, amount, detail, due, new_customer, order_number=0):
         name = clean(name, 2, 120, "الاسم")
-        detail = clean(detail, 1 if kind == "job" else 0, 500, "التفاصيل")
+        detail = clean(detail, 0, 500, "التفاصيل")
+        if kind not in {"customer", "debt", "receipt", "check", "price"}:
+            raise ValueError("نوع الحركة غير صالح.")
         if kind == "customer":
             amount = 0
         else:
             check_amount(amount)
-        if due:
-            try:
-                due = date.fromisoformat(due).isoformat()
-            except ValueError as error:
-                raise ValueError("اكتب التاريخ بصيغة سنة-شهر-يوم.") from error
+        due = self.due_date(due)
         view = project(self.ledger.read(), self.normalize)
+        if order_number and kind == "receipt":
+            detail = f"طلب رقم {order_number}"
         existing = view["balances"].get(self.normalize(name)) if kind in CUSTOMER_KINDS else None
         if existing:
             name = existing[0]
@@ -184,30 +227,72 @@ class Session:
                       kind, name, amount, detail, due, self.sender)
         if entry.key in view["results"]:
             return self.confirm(describe(entry, view["results"][entry.key]))
-        if existing and (new_customer or kind == "customer"):
-            raise ValueError(f"{name} مسجّل مسبقًا والرصيد المتبقي {existing[1]} شيكل. لم يُحفظ شيء. "
-                             "اسأل: هل المبلغ دين إضافي أم وصف للرصيد نفسه؟")
-        if kind in CUSTOMER_KINDS and not existing:
-            names = [item[0] for item in view["balances"].values()]
-            close = self.match(self.normalize(name), names)
-            if close:
-                raise ValueError(f"يوجد اسم قريب مسجّل: {'، '.join(close)}. لم يُحفظ شيء. "
-                                 "اسأل أيهما المقصود، واطلب اسمًا يميّز الزبون الجديد.")
-            if not new_customer:
-                raise ValueError(f"«{name}» غير مسجّل. لم يُحفظ شيء. اسأل هل هو زبون جديد.")
+        if kind in CUSTOMER_KINDS:
+            self.customer(view, name, new_customer, kind == "customer" and bool(existing))
+        if order_number and kind == "receipt":
+            job = self.order(view, order_number, name)
+            problem = refusal(job, view)
+            if problem:
+                raise ValueError(problem)
+            if amount > view["dues"][job.key]:
+                raise ValueError(f"الباقي على الطلب {order_number} هو {view['dues'][job.key]} شيكل فقط. "
+                                 "لم يُحفظ شيء. اسأل عن بقية المبلغ.")
         return self.write(entry)
 
-    def set_job_status(self, name, job_detail, status):
+    def order(self, view, number, name):
+        job = find_order(view, number)
+        if job is None or self.normalize(job.name) != self.normalize(name):
+            raise ValueError(f"لا يوجد طلب برقم {number} لهذا الزبون. لم يتغير شيء.")
+        return job
+
+    def open_order(self, name, work, price, deposit, due, new_customer):
+        name = clean(name, 2, 120, "الاسم")
+        work = clean(work, 1, 500, "وصف الشغل")
+        check_amount(price)
+        check_amount(deposit, 0)
+        due = self.due_date(due)
+        key = self.key("order", self.normalize(name), work, price, deposit, due)
+        entries = self.ledger.read()
+        view = project(entries, self.normalize)
+        rows = [entry for entry in entries if entry.key in {key, key + "+deposit"}]
+        if not rows:
+            name = self.customer(view, name, new_customer)
+            rows = order_entries(key, self.day, name, price, work, deposit, due, self.sender, view)
+            self.ledger.append(*rows)
+            view = project(self.ledger.read(), self.normalize)
+        lines = [self.confirm(describe(row, view["results"][row.key])) for row in rows]
+        return "\n".join(lines)
+
+    def set_job_status(self, order_number, name, job_detail, status):
         if status not in JOB_STATUSES:
             raise ValueError("الحالة غير صالحة.")
         view = project(self.ledger.read(), self.normalize)
         jobs = [job for job in view["jobs"] if self.normalize(job.name) == self.normalize(name)]
-        job = next((job for job in reversed(jobs) if job.detail == job_detail), None)
+        if order_number:
+            job = self.order(view, order_number, name)
+        else:
+            job = next((job for job in reversed(jobs) if job.detail == job_detail), None)
         if job is None:
             known = "، ".join(job.detail for job in jobs[-5:]) or "لا يوجد"
             raise ValueError(f"لم أجد هذا الشغل. المسجّل لهذا الزبون: {known}. لم يتغير شيء.")
         entry = Entry(self.key("status", job.key, status), self.day, "status", job.name, 0,
                       f"{status} | {job.detail}", "", self.sender)
+        if entry.key in view["results"]:
+            return self.confirm(describe(entry, view["results"][entry.key]))
+        if order_number:
+            problem = refusal(job, view, status)
+            if problem:
+                raise ValueError(problem)
+        return self.write(entry)
+
+    def set_payment_date(self, name, day, reason):
+        reason = clean(reason, 0, 500, "السبب")
+        if not self.due_date(day):
+            raise ValueError("موعد الدفع مطلوب. لم يُحفظ شيء.")
+        view = project(self.ledger.read(), self.normalize)
+        name = self.customer(view, clean(name, 2, 120, "الاسم"), False)
+        entry = Entry(self.key("promise", self.normalize(name), day), self.day, "promise", name, 0,
+                      reason, self.due_date(day), self.sender)
         if entry.key in view["results"]:
             return self.confirm(describe(entry, view["results"][entry.key]))
         return self.write(entry)
@@ -313,7 +398,8 @@ class Session:
 
     def run(self, block):
         handlers = {"save_record": self.save_record, "set_balance": self.set_balance,
-                    "set_job_status": self.set_job_status,
+                    "set_job_status": self.set_job_status, "open_order": self.open_order,
+                    "set_payment_date": self.set_payment_date,
                     "update_stock": self.update_stock,
                     "add_product": self.add_product, "save_note": self.save_note}
         try:
@@ -342,8 +428,9 @@ def snapshot(ledger, entries, view, now, payables):
         f"{heading} — التاريخ | النوع | الاسم | المبلغ | التفاصيل | التسليم:\n" + table(
             (entry.day, KIND_NAMES.get(entry.kind, entry.kind), entry.name, entry.amount,
              entry.detail, entry.due) for entry in moves[-RECENT_ENTRIES:]),
-        "الشغل المفتوح (غير المسلَّم) وحالته:\n"
+        "الطلبات المفتوحة (لم تُسلَّم أو لم تُدفع كاملة):\n"
         + ("\n".join(job_line(job, view) for job in open_jobs(view)) or "لا يوجد"),
+        collection_list(view, now.date().isoformat()),
         "المنيو — الصنف | الوحدة | السعر | التوصيل | خيارات التوصيل | التركيب:\n" + table(ledger.menu()),
         "المخزون:\n" + table(ledger.inventory()),
         "العمال والرواتب:\n" + table(ledger.payroll()),

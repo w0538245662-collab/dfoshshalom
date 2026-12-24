@@ -16,8 +16,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (JOB_STATUSES, Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs,
-                    parse_amount, parse_command, parse_new_customer, project)
+from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
+                    order_label, order_number, parse_amount, parse_command, parse_new_customer, project)
+from orders import STATUS_PATTERN, STATUS_WORDS, card, is_order_command, order_reply, pending
+from report import REPORT_REQUESTS, daily_report
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
@@ -25,6 +27,8 @@ send_blocked_until = 0.0
 message_lock = Lock()
 recent_replies = OrderedDict()
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
+REPORT_PHONES = ("+972508885806", "+972538245662")  # the owner and the manager
+REPORT_HOURS = range(8, 14)
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
 MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو",
@@ -41,19 +45,23 @@ WORKERS_REQUEST = re.compile(
 PAY_REQUEST = re.compile(r"(?:كم\s+)?(?:قبضة|قبضه|راتب|معاش)\s+(.+)")
 PAY_LIST_REQUESTS = {"الرواتب", "رواتب العمال", "كم رواتب العمال", "قائمة الرواتب"}
 OPEN_JOBS_REQUESTS = {"الشغل الجديد", "شغل جديد", "ما هو الشغل الجديد", "شو الشغل الجديد", "ايش الشغل الجديد",
-                      "ما الشغل الجديد", "حالة الشغل", "الشغل المفتوح", "قائمة الشغل"}
+                      "ما الشغل الجديد", "حالة الشغل", "الشغل المفتوح", "قائمة الشغل",
+                      "الطلبات", "الطلبات المفتوحة", "قائمة الطلبات"}
 JOB_REQUEST = re.compile(r"(?:حالة\s+)?(?:شغل|طلبات|طلب)\s+(.+)")
-JOB_STATUS_UPDATE = re.compile(rf"شغل\s+(.+)\s+({'|'.join(JOB_STATUSES[1:])})")
+JOB_STATUS_UPDATE = re.compile(rf"شغل\s+(.+)\s+({STATUS_PATTERN})")
 # Questions the fixed replies answer without Claude. A bare name is left to the conversation.
 BALANCE_QUESTION = re.compile(r"(?:رصيد|كم|قديش|ديش|اجمالي|مجموع)\s+.+")
 # Fixed replies that mean "not understood"; Claude answers these messages instead.
 UNSURE = ("لم أجد", "وجدت أكثر", "حدّد اسم", "أرسل اسم", "يوجد اسم قريب", "لهذا الزبون", "سجل الد")
 LEDGER_HELP = (
     "للتسجيل، استخدم إحدى الصيغ:\n"
+    "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026\n"
+    "(العربون والموعد اختياريان)\n"
+    "طلب 5 تصميم / تنفيذ / جاهز / تم التسليم / ملغي\n"
+    "طلب 5 دفع 200\nطلب 5 مدفوع\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
+    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
-    "شغل جديد | الاسم | التفاصيل | السعر | تاريخ التسليم (اختياري)\n"
-    "حالة شغل | الاسم | جاهز\n"
     "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
 )
 
@@ -238,21 +246,22 @@ def job_status_reply(text, query, parts, view, ledger, event_key, sender):
     """Update a job's status from fixed wording, or return None for any other message."""
     if normalize_name(parts[0]) == "حالة شغل" and len(parts) in {3, 4}:
         name, status, detail = normalize_name(parts[1]), normalize_name(parts[2]), (parts[3:] or [""])[0]
-        if status not in JOB_STATUSES:
-            return "اكتب إحدى الحالات: " + "، ".join(JOB_STATUSES)
+        if status not in STATUS_WORDS:
+            return "اكتب إحدى الحالات: تصميم، تنفيذ، جاهز، تم التسليم، ملغي"
     else:
         update = JOB_STATUS_UPDATE.fullmatch(query)
         if not update or text.strip().endswith(("؟", "?")):
             return None
         name, status, detail = update[1], update[2], ""
+    status = STATUS_WORDS[status]
     if event_key not in view["results"]:
-        jobs = [job for job in open_jobs(view) if normalize_name(job.name) == name
+        jobs = [job for job in view["jobs"] if pending(job, view) and normalize_name(job.name) == name
                 and (not detail or normalize_name(job.detail) == normalize_name(detail))]
         if not jobs:
             return "لم أجد شغلًا مفتوحًا بهذا الاسم. اكتب اسم الزبون الكامل."
         if len(jobs) > 1:
-            return ("لهذا الزبون أكثر من شغل مفتوح:\n" + "\n".join(job.detail for job in jobs)
-                    + "\nاكتب: حالة شغل | الاسم | الحالة | تفاصيل الشغل")
+            return ("لهذا الزبون أكثر من شغل مفتوح:\n" + "\n".join(order_label(job) for job in jobs)
+                    + "\nاكتب رقم الطلب، مثلًا: طلب 5 جاهز")
         day = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
         ledger.append(Entry(event_key, day, "status", jobs[0].name, 0,
                             f"{status} | {jobs[0].detail}", "", sender))
@@ -268,9 +277,11 @@ def ledger_reply(message, event_key, sender):
     query = normalize_name(text)
     if query == "طريقة التسجيل":
         return LEDGER_HELP, None
+    about_order = is_order_command(text, query)
     try:
-        opening = parse_new_customer(text)
-        command = (*opening, "", "", False) if opening else parse_command(text, normalize_name)
+        opening = None if about_order else parse_new_customer(text)
+        command = ((*opening, "", "", False, 0) if opening
+                   else None if about_order else parse_command(text, normalize_name))
     except ValueError as error:
         return str(error), None
 
@@ -310,8 +321,13 @@ def ledger_reply(message, event_key, sender):
 
     ledger_entries = ledger.read()
     view = project(ledger_entries, normalize_name)
+    if query in REPORT_REQUESTS:
+        return report_text(ledger, view), None
+    if about_order:
+        today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+        return order_reply(query, ledger, view, event_key, sender, today, normalize_name), None
     if command:
-        kind, name, amount, detail, due, natural_payment = command
+        kind, name, amount, detail, due, natural_payment, deposit = command
         existing = view["balances"].get(normalize_name(name))
         if event_key not in view["results"]:
             if kind == "customer" and existing:
@@ -320,7 +336,9 @@ def ledger_reply(message, event_key, sender):
                 # A stated balance for a known customer is not an additional debt.
                 return (f"{existing[0]} مسجّل مسبقًا، والرصيد المتبقي {existing[1]:,} ₪. "
                         "لإضافة دين آخر: دين جديد | الاسم | المبلغ"), None
-            if not existing and (natural_payment or kind in {"customer", "debt", "receipt", "check"}):
+            if not existing and kind == "promise":
+                return "لم أجد زبونًا بهذا الاسم. اكتب الاسم الكامل كما هو مسجّل.", None
+            if not existing and (natural_payment or kind in {"customer", "debt", "receipt", "check", "order"}):
                 close = name_matches(normalize_name(name), [item[0] for item in view["balances"].values()])
                 if opening and close:
                     return f"يوجد اسم قريب مسجّل: {close[0]}. أرسل اسم الزبون الكامل للتمييز بينهما.", None
@@ -330,11 +348,18 @@ def ledger_reply(message, event_key, sender):
             if existing:
                 name = existing[0]
             day = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
-            ledger.append(Entry(event_key, day, kind, name, amount, detail, due, sender))
+            if kind == "order":
+                ledger.append(*order_entries(event_key, day, name, amount, detail, deposit, due, sender, view))
+            else:
+                ledger.append(Entry(event_key, day, kind, name, amount, detail, due, sender))
             ledger_entries = ledger.read()
             view = project(ledger_entries, normalize_name)
         saved = next(entry for entry in ledger_entries if entry.key == event_key)
-        return describe(saved, view["results"][event_key]), None
+        reply = describe(saved, view["results"][event_key])
+        if event_key + "+deposit" in view["results"]:
+            paid = next(entry for entry in ledger_entries if entry.key == event_key + "+deposit")
+            reply += "\nالعربون: " + describe(paid, view["results"][paid.key])
+        return reply, None
 
     status_reply = job_status_reply(text, query, parts, view, ledger, event_key, sender)
     if status_reply:
@@ -371,6 +396,8 @@ def ledger_reply(message, event_key, sender):
         matches = name_matches(job[1], list(dict.fromkeys(entry.name for entry in view["jobs"])))
         if len(matches) == 1:
             records = [entry for entry in view["jobs"] if entry.name == matches[0]]
+            if len(records) == 1 and order_number(records[0]):
+                return card(records[0], view), None
             return "\n".join(job_line(row, view) for row in records[-5:]), None
         return "لم أجد طلبًا بهذا الاسم. اكتب اسم الزبون الكامل.", None
     return None, dict(view["balances"].values())
@@ -385,6 +412,42 @@ def payables_text():
         return "\n\n".join([*dict.fromkeys(payables.values()), monthly_payables(payables, today)])
     except (ValueError, TypeError, AttributeError, RecursionError):
         return "غير متاح حاليًا"
+
+
+def report_text(ledger, view):
+    try:
+        payables = json.loads(os.environ.get("PRINT_PAYABLES_JSON") or "{}")
+    except ValueError:
+        payables = {}
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    return daily_report(ledger, view, today, payables, MONTHS)[:4000]
+
+
+def send_daily_report(api_key, account_id):
+    """Send today's report once to each recipient. True when nothing is left to do for now."""
+    now = datetime.now(ZoneInfo("Asia/Jerusalem"))
+    keys = {f"daily-{now:%Y-%m-%d}-{phone[-4:]}": phone for phone in REPORT_PHONES}
+    if now.hour not in REPORT_HOURS or all(key in recent_replies for key in keys):
+        return True
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    sent = {row[0] for row in ledger.chats()}
+    text, complete = None, True
+    for key, phone in keys.items():
+        if key not in sent and key not in recent_replies:
+            text = text or report_text(ledger, project(ledger.read(), normalize_name))
+            try:
+                # The fixed message id gives a repeated attempt the same idempotency key.
+                delivered = send_reply(api_key, account_id, phone[1:] + "@c.us", key, text)
+            except (URLError, OSError) as error:
+                print(f"Daily report not sent ({getattr(error, 'code', 'unavailable')})", flush=True)
+                delivered = False
+            if not delivered:
+                complete = False  # the other recipient still gets theirs
+                continue
+            remember(key, text)
+            ledger.append_chat([key, f"{now:%Y-%m-%d %H:%M}", phone, "التقرير اليومي", text])
+        remember(key, "")
+    return complete
 
 
 def assistant_enabled(message):
@@ -407,9 +470,10 @@ def quick_reply(message, event_key, sender):
         return None
     text = message["text"]
     query = normalize_name(text)
+    about_order = is_order_command(text, query)
     try:
-        opening = parse_new_customer(text)
-        command = opening or parse_command(text, normalize_name)
+        opening = None if about_order else parse_new_customer(text)
+        command = opening or (None if about_order else parse_command(text, normalize_name))
     except ValueError:
         return None
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
@@ -427,7 +491,7 @@ def quick_reply(message, event_key, sender):
             return None
         if not opening and command[5] and not known:
             return None
-    fixed = (command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
+    fixed = (query in REPORT_REQUESTS or about_order or command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
              or query in PAY_LIST_REQUESTS or query in OPEN_JOBS_REQUESTS
              or JOB_REQUEST.fullmatch(query) or re.match(r"سعر\s", query)
              or BALANCE_QUESTION.fullmatch(query) or query in {"المقبوضات", "الشيكات المستلمة"})
@@ -546,7 +610,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"Alsalam Webhook Online")
 
+    def daily(self):
+        """Public on purpose: it can only send the fixed recipients their report, once a day."""
+        account_id = os.environ.get("PRINT_WHATSAPP_ACCOUNT_ID")
+        api_key = os.environ.get("MESSENGER_AGENT_API_KEY")
+        done = False
+        if account_id and api_key and os.environ.get("PRINT_LEDGER_SHEET_ID"):
+            try:
+                with message_lock:
+                    done = send_daily_report(api_key, account_id)
+            except (LedgerUnavailable, URLError, OSError) as error:
+                self.log_error("Daily report failed (%s)", type(error).__name__)
+        if not done:
+            self.send_error(503)
+            return
+        self.send_response(204)
+        self.end_headers()
+
     def do_POST(self):
+        if self.path == "/daily":
+            self.daily()
+            return
         if self.path != "/webhook":
             self.send_error(404)
             return

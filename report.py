@@ -1,0 +1,134 @@
+"""The owner's daily WhatsApp report, built from the ledger without Claude."""
+
+import re
+from datetime import date, timedelta
+
+from ledger import DELIVERED, order_label
+from orders import pending
+
+REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
+DAYS_AHEAD = 21
+TOP = 8
+
+
+def whole(value):
+    """Read 14000, "14,000" or "-38,000" from a sheet cell; None when it is not a number."""
+    match = re.fullmatch(r"(-?)\s*(\d[\d,]*)(?:\.0+)?\s*₪?", str(value).strip().replace("\u200e", ""))
+    return int(match[1] + match[2].replace(",", "")) if match else None
+
+
+def next_day(today, day):
+    """The next date, today included, that falls on this day of the month."""
+    for offset in range(62):
+        candidate = today + timedelta(days=offset)
+        if candidate.day == day:
+            return candidate
+    return None
+
+
+def supplier_payments(payables, months):
+    """Return (dated payments, first lines of schedules that hold no readable date)."""
+    found, unread = [], []
+    pattern = re.compile(rf"(\d{{1,2}}) ({'|'.join(months)}) (\d{{4}})")
+    for text in dict.fromkeys(payables.values()):
+        supplier, any_date = text.splitlines()[0].split(" — ", 1)[0], False
+        for line in text.splitlines():
+            when, amount = pattern.search(line), re.search(r"([\d,]+) ₪", line)
+            if when and amount:
+                any_date = True
+                try:
+                    day = date(int(when[3]), months.index(when[2]) + 1, int(when[1]))
+                except ValueError:
+                    continue
+                found.append((day, supplier, int(amount[1].replace(",", ""))))
+        if not any_date:
+            unread.append(text.splitlines()[0])
+    return found, unread
+
+
+def section(title, lines):
+    return f"*{title}*\n" + ("\n".join(lines) or "لا يوجد")
+
+
+def daily_report(ledger, view, today, payables, months):
+    now = today.isoformat()
+    working = [job for job in view["jobs"] if pending(job, view)]
+    status = view["statuses"]
+
+    def jobs(chosen):
+        return [f"• {order_label(job)} — {job.name}" + (f" — تسليم {job.due}" if job.due else "")
+                for job in chosen[:15]] + ([f"و{len(chosen) - 15} غيرها"] if len(chosen) > 15 else [])
+
+    header, *rows = ledger.payroll() or [[]]
+    pay = next((i for i, title in enumerate(header) if "الراتب" in str(title)), None)
+    pay_day = next((i for i, title in enumerate(header) if "يوم الصرف" in str(title)), None)
+    staff = [[str(cell).strip() for cell in row] + [""] * (len(header) - len(row)) for row in rows if row and row[0]]
+    designers = "، ".join(row[0] for row in staff if len(row) > 1 and row[1] == "مصمم")
+    others = "، ".join(row[0] for row in staff if len(row) > 1 and row[1] != "مصمم")
+
+    upcoming, unread = supplier_payments(payables, months)
+    salaries = {}
+    for row in staff if pay is not None and pay_day is not None else ():
+        amount, day = whole(row[pay]), whole(row[pay_day])
+        when = next_day(today, day) if amount and day else None
+        if when:
+            salaries[when] = salaries.get(when, 0) + amount
+    upcoming += [(when, "رواتب العمال", amount) for when, amount in salaries.items()]
+    bank = []
+    for row in ledger.bank()[1:]:
+        cells = [str(cell).strip() for cell in row] + [""] * 4
+        amount, monthly = whole(cells[3]), re.match(r"(\d{1,2}) من كل شهر", cells[0])
+        if amount is None:
+            continue
+        if monthly:
+            upcoming.append((next_day(today, int(monthly[1])), cells[1], amount))
+        else:
+            bank.append(f"{cells[1]}: {amount:,} ₪ (مسجّل بتاريخ {cells[0]})")
+    soon = sorted(item for item in upcoming if item[0] and today <= item[0] <= today + timedelta(days=DAYS_AHEAD))
+
+    debts = {key: item for key, item in view["balances"].items() if item[1]}
+    promised = sorted((view["promises"][key].due, name, balance) for key, (name, balance) in debts.items()
+                      if key in view["promises"] and view["promises"][key].due <= now)
+    undated = sorted(((balance, name) for key, (name, balance) in debts.items()
+                      if key not in view["promises"]), reverse=True)
+    calls = [f"• {name} — {balance:,} ₪ — كان موعده {due}" for due, name, balance in promised[:TOP]]
+    calls += [f"• {name} — {balance:,} ₪ — بلا موعد دفع" for balance, name in undated[:max(0, TOP - len(calls))]]
+
+    late = [job for job in working if job.due and job.due < now]
+    due_today = [job for job in working if job.due == now]
+    yesterday = (today - timedelta(days=1)).isoformat()
+    new = [job for job in view["jobs"] if job.day >= yesterday and pending(job, view)]
+    unpaid = [job for job in view["jobs"] if status[job.key] == DELIVERED and view["dues"].get(job.key)]
+
+    actions = []
+    if late:
+        actions.append(f"• إنهاء {len(late)} من الطلبات المتأخرة، أو الاتفاق على موعد جديد")
+    if due_today:
+        actions.append(f"• تسليم {len(due_today)} من طلبات اليوم وقبض الباقي عند التسليم")
+    if unpaid:
+        actions.append(f"• قبض {sum(view['dues'][job.key] for job in unpaid):,} ₪ عن شغل تم تسليمه")
+    if undated:
+        actions.append(f"• تحديد موعد دفع لـ{len(undated)} من الزبائن")
+    if not working:
+        actions.append("• تسجيل الشغل الجاري كطلبات، ليظهر هنا")
+
+    money = [f"ديون الزبائن: {sum(item[1] for item in debts.values()):,} ₪"] + bank
+    money += [f"• {when.isoformat()} — {name}: {amount:,} ₪" for when, name, amount in soon]
+    if soon:
+        money.append(f"المطلوب دفعه خلال {DAYS_AHEAD} يومًا: {sum(item[2] for item in soon):,} ₪")
+    money += [f"• دفعة بلا تاريخ مقروء: {line}" for line in unread]
+
+    return "\n\n".join((
+        f"صباح الخير. تقرير مطبعة السلام {now}",
+        section("المطلوب اليوم", actions),
+        section("تسليم اليوم", jobs(due_today)),
+        section("متأخر عن الموعد", jobs(late)),
+        section("طلبات جديدة منذ أمس", jobs(new)),
+        section(f"عند المصمم{' ' + designers if designers else ''}",
+                jobs([job for job in working if status[job.key] == "تصميم"])),
+        section(f"عند العمال{' (' + others + ')' if others else ''}",
+                jobs([job for job in working if status[job.key] in {"تنفيذ", "قيد العمل"}])),
+        section("جاهز للتسليم", jobs([job for job in working if status[job.key] == "جاهز"])),
+        section("اتصالات التحصيل اليوم", calls),
+        section("المال", money),
+    ))
