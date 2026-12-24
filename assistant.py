@@ -10,7 +10,7 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import (JOB_STATUSES, Entry, describe, job_line, open_jobs, order_entries, project)
+from ledger import (JOB_STATUSES, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project)
 from orders import collection_list, find_order, refusal
 
 MODEL = "claude-opus-5-6"
@@ -21,7 +21,7 @@ REPLY_LIMIT = 4000
 CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "order"}
 KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
-    "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)",
+    "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -38,7 +38,8 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - السؤال ليس معلومة للحفظ. «فلان دفع 100؟» سؤال، و«فلان دفع 100» معلومة.
 - save_record للزبائن والديون والمقبوضات والشيكات المستلمة والأسعار. open_order لفتح بطاقة طلب شغل جديد. add_product لصنف جديد في المنيو. set_job_status لنقل الطلب بين المراحل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. set_payment_date لموعد وعد به زبون عليه دين، مع سبب التأخير إن ذُكر. save_note لأي معلومة أخرى مفيدة، مثل توضيح أن اسمين لجهة واحدة.
 - كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
-- مراحل الطلب: جديد، ثم تصميم (عند المصمم)، ثم تنفيذ (على الماكينات)، ثم جاهز، ثم تم التسليم. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة.
+- كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز وكم بقي عليه. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
+- مراحل الطلب: تصميم (عند المصمم)، ثم تنفيذ (على الماكينات)، ثم جاهز، ثم تم التسليم. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة.
 - إذا كانت الدفعة عن طلب محدد فضع رقمه في order_number. إذا كان على الزبون أكثر من طلب غير مدفوع ولم يتضح أيها المقصود فاسأل.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
 - إذا كان الاسم غير مسجّل، فلا تضع new_customer=true إلا إذا قال المسؤول إنه زبون جديد أو أكّد ذلك. غير ذلك اسأل أولًا.
@@ -87,6 +88,10 @@ TOOLS = [
         "name": {**TEXT, "description": "اسم الزبون كما هو مسجّل"},
         "job_detail": {**TEXT, "description": "لشغل قديم بلا رقم: تفاصيله كما هي مسجّلة حرفيًا. غير ذلك نص فارغ"},
         "status": {"type": "string", "enum": list(JOB_STATUSES)},
+    }),
+    tool("save_phone", "يحفظ رقم هاتف زبون مسجّل أو عامل، ويحل محل رقمه السابق.", {
+        "name": {**TEXT, "description": "الاسم كما هو مسجّل"},
+        "phone": {**TEXT, "description": "رقم الهاتف كما كتبه المسؤول"},
     }),
     tool("set_payment_date", "يسجّل الموعد الذي سيدفع فيه زبون دينه، ويحل محل الموعد السابق.", {
         "name": {**TEXT, "description": "اسم الزبون كما هو مسجّل"},
@@ -285,6 +290,20 @@ class Session:
                 raise ValueError(problem)
         return self.write(entry)
 
+    def save_phone(self, name, phone):
+        number = parse_phone(phone)
+        if not number:
+            raise ValueError("رقم الهاتف غير صالح. لم يُحفظ شيء.")
+        view = project(self.ledger.read(), self.normalize)
+        workers = [worker for worker, _ in self.ledger.workers()]
+        known = next((worker for worker in workers if self.normalize(worker) == self.normalize(name)), None)
+        name = known or self.customer(view, clean(name, 2, 120, "الاسم"), False)
+        entry = Entry(self.key("phone", self.normalize(name), number), self.day, "phone", name, 0,
+                      number, "", self.sender)
+        if entry.key in view["results"]:
+            return self.confirm(describe(entry, view["results"][entry.key]))
+        return self.write(entry)
+
     def set_payment_date(self, name, day, reason):
         reason = clean(reason, 0, 500, "السبب")
         if not self.due_date(day):
@@ -399,7 +418,7 @@ class Session:
     def run(self, block):
         handlers = {"save_record": self.save_record, "set_balance": self.set_balance,
                     "set_job_status": self.set_job_status, "open_order": self.open_order,
-                    "set_payment_date": self.set_payment_date,
+                    "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
                     "update_stock": self.update_stock,
                     "add_product": self.add_product, "save_note": self.save_note}
         try:

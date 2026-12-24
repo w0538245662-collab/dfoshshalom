@@ -23,6 +23,7 @@ OPERATIONS = {
     "طلب جديد": "order",
     "تسجيل سعر": "price",
     "موعد دفع": "promise",
+    "رقم": "phone",
 }
 DELIVERED, CANCELLED = "تم التسليم", "ملغي"
 JOB_STATUSES = ("جديد", "تصميم", "تنفيذ", "جاهز", DELIVERED, CANCELLED)
@@ -82,6 +83,13 @@ def parse_new_customer(text):
             return "customer", name, 0
     raise ValueError("لم أحفظ الزبون. اكتب مثلًا: زبون جديد أحمد محمد عليه 500")
 
+def parse_phone(value):
+    """Return an Israeli mobile number as +9725XXXXXXXX, or None."""
+    digits = re.sub(r"[\s\-+()\u200e\u202a\u202c]", "", value)
+    match = re.fullmatch(r"(?:972|0)?(5[0-9]{8})", digits)
+    return "+972" + match[1] if match else None
+
+
 def parse_due(value):
     """Accept 2026-12-30 or 30/12/2026 (also with dots)."""
     match = re.fullmatch(r"(\d{1,2})[/.](\d{1,2})[/.](\d{4})", value)
@@ -107,7 +115,7 @@ def order_label(job):
     return f"طلب {number}: {order_work(job)}" if number else job.detail
 
 
-def order_entries(key, day, name, amount, work, deposit, due, source, view):
+def order_entries(key, day, name, amount, work, deposit, due, source, view, phone=""):
     """The rows that open one order card, with the next free number."""
     if deposit > amount:
         raise ValueError("العربون أكبر من سعر الطلب.")
@@ -115,11 +123,13 @@ def order_entries(key, day, name, amount, work, deposit, due, source, view):
     entries = [Entry(key, day, "order", name, amount, f"{number} | {work}", due, source)]
     if deposit:
         entries.append(Entry(key + "+deposit", day, "receipt", name, deposit, f"طلب رقم {number}", "", source))
+    if phone:
+        entries.append(Entry(key + "+phone", day, "phone", name, 0, phone, "", source))
     return entries
 
 
 def parse_command(text, normalize):
-    """Return (kind, name, amount, detail, due, natural payment, deposit), or None."""
+    """Return (kind, name, amount, detail, due, natural payment, deposit[, phone]), or None."""
     parts = [part.strip() for part in text.split("|")]
     prefix = normalize(parts[0])
     kind = OPERATIONS.get(prefix)
@@ -138,18 +148,25 @@ def parse_command(text, normalize):
         return kind, name, 0, "", "", False, 0
     if kind in {"debt", "receipt", "check", "price"} and len(parts) == 3:
         return kind, name, parse_amount(parts[2]), "", "", False, 0
+    if kind == "phone" and len(parts) == 3:
+        phone = parse_phone(parts[2])
+        if not phone:
+            raise ValueError("اكتب رقم الهاتف هكذا: 0501234567")
+        return kind, name, 0, phone, "", False, 0
     if kind == "promise" and len(parts) in {3, 4}:
         return kind, name, 0, (parts[3:] or [""])[0][:500], parse_due(parts[2]), False, 0
-    if kind == "order" and 4 <= len(parts) <= 6 and 1 <= len(parts[2]) <= 500:
-        amount, due, deposit = parse_amount(parts[3]), "", 0
+    if kind == "order" and 4 <= len(parts) <= 7 and 1 <= len(parts[2]) <= 500:
+        amount, due, deposit, phone = parse_amount(parts[3]), "", 0, ""
         for extra in filter(None, parts[4:]):
             if extra.startswith("عربون"):
                 deposit = parse_amount(extra.removeprefix("عربون"))
+            elif parse_phone(extra):
+                phone = parse_phone(extra)
             else:
                 due = parse_due(extra)
         if deposit > amount:
             raise ValueError("العربون أكبر من سعر الطلب.")
-        return kind, name, amount, parts[2], due, False, deposit
+        return kind, name, amount, parts[2], due, False, deposit, phone
     raise ValueError("البيانات ناقصة. اكتب «طريقة التسجيل» لعرض الصيغ.")
 
 
@@ -163,6 +180,7 @@ def project(entries, normalize):
     statuses = {}
     history = {}
     promises = {}  # customer key -> latest agreed payment date and reason
+    phones = {}  # name key -> latest number, for customers and workers alike
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
 
     def settle(name_key, balance):
@@ -198,8 +216,9 @@ def project(entries, normalize):
             checks.append(entry)
         if entry.kind in {"job", "order"}:
             jobs.append(entry)
-            statuses[entry.key] = JOB_STATUSES[0]
-            history[entry.key] = [(JOB_STATUSES[0], entry.day)]
+            # Every new order goes to the designer first.
+            statuses[entry.key] = "تصميم" if entry.kind == "order" else JOB_STATUSES[0]
+            history[entry.key] = [(statuses[entry.key], entry.day)]
             if entry.kind == "order":
                 dues[entry.key] = entry.amount
         if entry.kind == "status":
@@ -219,6 +238,8 @@ def project(entries, normalize):
             prices[key] = entry
         if entry.kind == "promise":
             promises[key] = entry
+        if entry.kind == "phone":
+            phones[key] = entry.detail
         if entry.kind in {"opening", "adjustment", "customer", "debt", "receipt", "check", "job", "order"} or touched:
             balances[key] = (existing_name, balance)
             settle(key, balance)
@@ -239,7 +260,8 @@ def project(entries, normalize):
                 notes.append(f"الطلب {number} مدفوع بالكامل.")
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
-                results=results, statuses=statuses, history=history, dues=dues, promises=promises)
+                results=results, statuses=statuses, history=history, dues=dues, promises=promises,
+                phones=phones)
 
 
 def is_open(job, view):
@@ -267,7 +289,7 @@ def describe(entry, result):
     if entry.kind == "order":
         text = (f"فُتح طلب رقم {order_number(entry)} — {name}: {order_work(entry)} — السعر {amount:,} ₪"
                 + (f" — التسليم {entry.due}" if entry.due else ""))
-        return f"{text}. الرصيد على الزبون: {balance:,} ₪."
+        return f"{text}. المرحلة: تصميم. الرصيد على الزبون: {balance:,} ₪."
     if entry.kind == "receipt":
         text = (f"{name} — الرصيد قبل القبض: {previous:,} ₪. "
                 f"المقبوض المسجّل: {amount:,} ₪. المتبقي: {balance:,} ₪.")
@@ -296,6 +318,8 @@ def describe(entry, result):
         return f"سُجّل سعر {entry.name}: {amount:,} ₪."
     if entry.kind == "adjustment":
         return f"{name} — صُحّح الرصيد من {previous:,} ₪ إلى {balance:,} ₪."
+    if entry.kind == "phone":
+        return f"رقم {entry.name}: 0{entry.detail[4:]}"
     if entry.kind == "promise":
         return (f"{name} — موعد الدفع: {entry.due}" + (f" — السبب: {entry.detail}" if entry.detail else "")
                 + f". الرصيد المتبقي {balance:,} ₪.")

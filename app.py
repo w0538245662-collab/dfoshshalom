@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, project)
-from orders import STATUS_PATTERN, STATUS_WORDS, card, is_order_command, order_reply, pending
+from orders import STATUS_PATTERN, STATUS_WORDS, card, is_order_command, notices, order_reply, pending
 from report import REPORT_REQUESTS, daily_report
 
 API_BASE = "https://messengeragent.dev/api/v1"
@@ -55,8 +55,8 @@ BALANCE_QUESTION = re.compile(r"(?:رصيد|كم|قديش|ديش|اجمالي|م
 UNSURE = ("لم أجد", "وجدت أكثر", "حدّد اسم", "أرسل اسم", "يوجد اسم قريب", "لهذا الزبون", "سجل الد")
 LEDGER_HELP = (
     "للتسجيل، استخدم إحدى الصيغ:\n"
-    "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026\n"
-    "(العربون والموعد اختياريان)\n"
+    "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567\n"
+    "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / تنفيذ / جاهز / تم التسليم / ملغي\n"
     "طلب 5 دفع 200\nطلب 5 مدفوع\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
     "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\n\n"
@@ -327,7 +327,7 @@ def ledger_reply(message, event_key, sender):
         today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
         return order_reply(query, ledger, view, event_key, sender, today, normalize_name), None
     if command:
-        kind, name, amount, detail, due, natural_payment, deposit = command
+        kind, name, amount, detail, due, natural_payment, deposit, *phone = command
         existing = view["balances"].get(normalize_name(name))
         if event_key not in view["results"]:
             if kind == "customer" and existing:
@@ -336,6 +336,11 @@ def ledger_reply(message, event_key, sender):
                 # A stated balance for a known customer is not an additional debt.
                 return (f"{existing[0]} مسجّل مسبقًا، والرصيد المتبقي {existing[1]:,} ₪. "
                         "لإضافة دين آخر: دين جديد | الاسم | المبلغ"), None
+            if kind == "phone" and not existing:
+                known = name_matches(normalize_name(name), [worker for worker, _ in ledger.workers()])
+                if len(known) != 1:
+                    return "لم أجد زبونًا أو عاملًا بهذا الاسم. اكتب الاسم الكامل كما هو مسجّل.", None
+                name = known[0]
             if not existing and kind == "promise":
                 return "لم أجد زبونًا بهذا الاسم. اكتب الاسم الكامل كما هو مسجّل.", None
             if not existing and (natural_payment or kind in {"customer", "debt", "receipt", "check", "order"}):
@@ -349,7 +354,8 @@ def ledger_reply(message, event_key, sender):
                 name = existing[0]
             day = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
             if kind == "order":
-                ledger.append(*order_entries(event_key, day, name, amount, detail, deposit, due, sender, view))
+                ledger.append(*order_entries(event_key, day, name, amount, detail, deposit, due, sender, view,
+                                             *phone))
             else:
                 ledger.append(Entry(event_key, day, kind, name, amount, detail, due, sender))
             ledger_entries = ledger.read()
@@ -412,6 +418,35 @@ def payables_text():
         return "\n\n".join([*dict.fromkeys(payables.values()), monthly_payables(payables, today)])
     except (ValueError, TypeError, AttributeError, RecursionError):
         return "غير متاح حاليًا"
+
+
+def send_notices(event_key, api_key, account_id):
+    """Tell the designer or the customer about what this message saved; return lines for the sender."""
+    spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
+    if not spreadsheet_id:
+        return []
+    ledger = sheet_ledger(spreadsheet_id)
+    entries = ledger.read()
+    saved = [entry for entry in entries if entry.key == event_key or entry.key.startswith(event_key + "-")]
+    if not any(entry.kind in {"order", "status"} for entry in saved):
+        return []
+    designers = [name for name, role in ledger.workers() if normalize_name(role) == "مصمم"]
+    lines = []
+    for entry, phone, text, who in notices(saved, project(entries, normalize_name), designers, normalize_name):
+        if not phone:
+            name = who.split(" ", 1)[1]
+            lines.append(f"لم تُرسل رسالة إلى {who}: رقمه غير مسجّل. اكتب: رقم | {name} | 05...")
+            continue
+        try:
+            sent = send_reply(api_key, account_id, phone[1:] + "@c.us", "notice-" + entry.key, text)
+        except HTTPError as error:
+            if error.code in {409, 429} or error.code >= 500:
+                raise  # temporary: the redelivery tries again with the same idempotency key
+            sent = None
+        if sent is False:
+            raise URLError("notice not accepted")
+        lines.append(f"أُرسلت رسالة إلى {who}." if sent else f"تعذّر إرسال رسالة إلى {who}. راجع رقمه.")
+    return lines
 
 
 def report_text(ledger, view):
@@ -487,7 +522,7 @@ def quick_reply(message, event_key, sender):
         close = name_matches(normalize_name(name), [item[0] for item in view["balances"].values()])
         if opening and (known or close or len(name.split()) > 2):
             return None  # A longer "name" may be a sentence.
-        if kind == "customer" and known or kind != "price" and close and not known:
+        if kind == "customer" and known or kind not in {"price", "phone"} and close and not known:
             return None
         if not opening and command[5] and not known:
             return None
@@ -726,9 +761,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
+            lines = send_notices(event_key, api_key, account_id)
+            reply = "\n".join([reply, *lines])
             sent = send_reply(
                 api_key, account_id, message["conversationId"], message_id, reply
             )
+        except LedgerUnavailable:
+            self.log_error("Print ledger unavailable")
+            sent = False
         except (URLError, OSError) as error:
             self.log_error("Reply failed (upstream status %s)", getattr(error, "code", "unavailable"))
             sent = False
