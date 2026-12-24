@@ -18,8 +18,15 @@ OPERATIONS = {
     "طلب جديد": "job",
     "تسجيل سعر": "price",
 }
-AMOUNT = re.compile(r"([0-9٠-٩۰-۹]+|[0-9٠-٩۰-۹]{1,3}(?:[,٬][0-9٠-٩۰-۹]{3})+)(?:\s*(?:₪|شيكل|شكل))?")
+AMOUNT = re.compile(r"([0-9٠-٩۰-۹]+|[0-9٠-٩۰-۹]{1,3}(?:[,٬.][0-9٠-٩۰-۹]{3})+)(?:\s*(?:₪|شيكل|شكل))?")
 PAYMENT = re.compile(r"(.+?)\s+(?:دفع|دافع|دافِع)\s+(.+)")
+# Plain wording such as "سجل <name> زبون جديد باقي حساب عليه 22.400" or "زبون جديد <name>".
+NEW_CUSTOMER = re.compile(
+    r"(?:السلام عليكم\s+)?(?:(?P<verb>سجل|سجلي|ضيف|أضف|اضف)\s+)?"
+    r"(?:زبون جديد\s+(?:(?:اسمه|اسمها|الاسم)\s+)?(?P<after>.{2,120}?)|(?P<before>.{2,120}?)\s+زبون جديد)"
+    r"(?:(?:\s+(?:باقي|الباقي|حساب|حسابه|دين|مبلغ|رصيد|رصيده|عليه|عليها))+\s+"
+    r"(?P<amount>[0-9٠-٩۰-۹][0-9٠-٩۰-۹,٬.]*(?:\s*(?:₪|شيكل|شكل))?))?(?:\s+سجل جديد)?"
+)
 
 
 class LedgerUnavailable(Exception):
@@ -42,11 +49,26 @@ def parse_amount(value):
     match = AMOUNT.fullmatch(value.strip())
     if not match:
         raise ValueError("اكتب المبلغ بالأرقام بالشيكل.")
-    amount = int(match[1].replace(",", "").replace("٬", ""))
+    amount = int(match[1].replace(",", "").replace("٬", "").replace(".", ""))
     if not 0 < amount <= 100_000_000:
         raise ValueError("أدخل مبلغًا موجبًا بالشيكل.")
     return amount
 
+
+def parse_new_customer(text):
+    """Parse free-form "new customer" messages into (kind, name, amount)."""
+    text = " ".join(text.split())
+    if "زبون جديد" not in text or "|" in text or text.endswith(("؟", "?")):
+        return None
+    match = NEW_CUSTOMER.fullmatch(text.rstrip("."))
+    if match:
+        name = match["after"] or match["before"]
+        clear_name = not re.search(r"\d|\b(?:عليه|عليها|دفع)\b", name)
+        if clear_name and match["amount"]:
+            return "debt", name, parse_amount(match["amount"])
+        if clear_name and (match["after"] or match["verb"]):
+            return "customer", name, 0
+    raise ValueError("لم أحفظ الزبون. اكتب مثلًا: زبون جديد أحمد محمد عليه 500")
 
 def parse_command(text, normalize):
     parts = [part.strip() for part in text.split("|")]

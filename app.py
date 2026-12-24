@@ -13,7 +13,8 @@ from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from ledger import Entry, LedgerUnavailable, SheetLedger, parse_amount, parse_command, project
+from ledger import (Entry, LedgerUnavailable, SheetLedger, parse_amount, parse_command,
+                    parse_new_customer, project)
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
@@ -139,7 +140,9 @@ def debt_answer(message, balances=None):
     is_list = query in DEBT_LIST_REQUESTS
     is_debt_total = DEBT_TOTAL_REQUEST.fullmatch(query)
     lookup = re.fullmatch(
-        r"(?:رصيد|دين|كم دين|كم حساب|كم المبلغ على|(?:قديش|كم|ديش) (?:ظل|بقي|باقي) على)\s*[:：]?\s+(.+)",
+        # normalize_name turns "على" into "علي", which is also a first name.
+        r"(?:(?:رصيد|دين|كم دين|كم رصيد|كم حساب)\s*[:：]?"
+        r"|(?:قديش|كم|ديش) (?:المبلغ|حساب|(?:ظل|بقي|باقي|الباقي)(?: حساب)?)(?= علي ))\s+(.+)",
         query,
     )
     try:
@@ -166,7 +169,13 @@ def debt_answer(message, balances=None):
         return response
 
     wanted = lookup[1] if lookup else query
-    matches = name_matches(wanted, debts)
+    matches = []
+    if lookup and wanted.startswith("علي "):
+        if "على" not in raw_text:
+            matches = name_matches(wanted, debts)
+        if not matches:
+            wanted = wanted.removeprefix("علي ")
+    matches = matches or name_matches(wanted, debts)
     if not matches and lookup:
         matches = name_matches(wanted, debts, partial_name=True)
     if len(matches) == 1:
@@ -190,7 +199,8 @@ def ledger_reply(message, event_key, sender):
     if query == "طريقة التسجيل":
         return LEDGER_HELP, None
     try:
-        command = parse_command(text, normalize_name)
+        opening = parse_new_customer(text)
+        command = (*opening, "", "", False) if opening else parse_command(text, normalize_name)
     except ValueError as error:
         return str(error), None
 
@@ -234,8 +244,14 @@ def ledger_reply(message, event_key, sender):
         if event_key not in view["results"]:
             if kind == "customer" and existing:
                 return f"{existing[0]} مسجّل مسبقًا.", None
+            if opening and existing:
+                # A stated balance for a known customer is not an additional debt.
+                return (f"{existing[0]} مسجّل مسبقًا، والرصيد المتبقي {existing[1]:,} ₪. "
+                        "لإضافة دين آخر: دين جديد | الاسم | المبلغ"), None
             if not existing and (natural_payment or kind in {"customer", "debt", "receipt", "check"}):
                 close = name_matches(normalize_name(name), [item[0] for item in view["balances"].values()])
+                if opening and close:
+                    return f"يوجد اسم قريب مسجّل: {close[0]}. أرسل اسم الزبون الكامل للتمييز بينهما.", None
                 if close or natural_payment:
                     return ("أرسل اسم الزبون الكامل كما هو مسجّل، "
                             "أو استخدم «مقبوض | الاسم | المبلغ» لتسجيل قبض جديد."), None
