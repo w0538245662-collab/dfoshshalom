@@ -11,7 +11,8 @@ from datetime import date
 from functools import lru_cache
 
 from ledger import (JOB_STATUSES, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project)
-from orders import collection_list, find_order, refusal
+from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, pending, refusal, staff_phones,
+                    transfer_entry)
 
 MODEL = "claude-opus-5-6"
 MAX_TURNS = 6
@@ -22,6 +23,7 @@ CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "order"}
 KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
+    "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -40,6 +42,7 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز وكم بقي عليه. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
 - مراحل الطلب: تصميم (عند المصمم)، ثم تنفيذ (على الماكينات)، ثم جاهز، ثم تم التسليم (ومنه التركيب عند الزبون). الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة.
+- كل طلب يتابعه شخص حتى يُدفع كل المبلغ. لتحويله إلى شخص آخر transfer_order، ولتغيير موعد التسليم set_delivery_date. «الطلب مغلق» تعني أنه سُلّم ودُفع كاملًا: سجّل الباقي كمقبوض عليه ثم «تم التسليم».
 - إذا كانت الدفعة عن طلب محدد فضع رقمه في order_number. إذا كان على الزبون أكثر من طلب غير مدفوع ولم يتضح أيها المقصود فاسأل.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
 - إذا كان الاسم غير مسجّل، فلا تضع new_customer=true إلا إذا قال المسؤول إنه زبون جديد أو أكّد ذلك. غير ذلك اسأل أولًا.
@@ -88,6 +91,14 @@ TOOLS = [
         "name": {**TEXT, "description": "اسم الزبون كما هو مسجّل"},
         "job_detail": {**TEXT, "description": "لشغل قديم بلا رقم: تفاصيله كما هي مسجّلة حرفيًا. غير ذلك نص فارغ"},
         "status": {"type": "string", "enum": list(JOB_STATUSES)},
+    }),
+    tool("transfer_order", "ينقل متابعة طلب مفتوح إلى المصمم أو أحد المسؤولين، والنظام يرسل له التفاصيل.", {
+        "order_number": {"type": "integer"},
+        "person": {**TEXT, "description": "اسم من سيتابع الطلب، بالعربية"},
+    }),
+    tool("set_delivery_date", "يغيّر موعد تسليم طلب مفتوح.", {
+        "order_number": {"type": "integer"},
+        "day": {**TEXT, "description": "YYYY-MM-DD"},
     }),
     tool("save_phone", "يحفظ رقم هاتف زبون مسجّل أو عامل، ويحل محل رقمه السابق.", {
         "name": {**TEXT, "description": "الاسم كما هو مسجّل"},
@@ -290,6 +301,32 @@ class Session:
                 raise ValueError(problem)
         return self.write(entry)
 
+    def transfer_order(self, order_number, person):
+        view = project(self.ledger.read(), self.normalize)
+        key = self.key("handler", order_number, person)
+        if key in view["results"]:
+            entry = next(entry for entry in self.ledger.read() if entry.key == key)
+            return self.confirm(describe(entry, view["results"][key]))
+        job = find_order(view, order_number)
+        if job is None:
+            raise ValueError(f"لا يوجد طلب برقم {order_number}.")
+        designers = designer_names(self.ledger.workers(), self.normalize)
+        return self.write(transfer_entry(job, person, view, staff_phones(view, designers, self.normalize), designers,
+                                         key, self.day, self.sender, self.normalize))
+
+    def set_delivery_date(self, order_number, day):
+        view = project(self.ledger.read(), self.normalize)
+        job = find_order(view, order_number)
+        if job is None or not pending(job, view):
+            raise ValueError(f"لا يوجد طلب قيد العمل برقم {order_number}.")
+        if not self.due_date(day):
+            raise ValueError("موعد التسليم مطلوب.")
+        entry = Entry(self.key("reschedule", job.key, day), self.day, "reschedule", job.name, 0,
+                      job.detail, self.due_date(day), self.sender)
+        if entry.key in view["results"]:
+            return self.confirm(describe(entry, view["results"][entry.key]))
+        return self.write(entry)
+
     def save_phone(self, name, phone):
         number = parse_phone(phone)
         if not number:
@@ -297,6 +334,8 @@ class Session:
         view = project(self.ledger.read(), self.normalize)
         workers = [worker for worker, _ in self.ledger.workers()]
         known = next((worker for worker in workers if self.normalize(worker) == self.normalize(name)), None)
+        if known is None and number in ALLOWED_SENDERS and self.normalize(name) not in view["balances"]:
+            known = self.normalize(clean(name, 2, 120, "الاسم"))  # one of the people who run the shop
         name = known or self.customer(view, clean(name, 2, 120, "الاسم"), False)
         entry = Entry(self.key("phone", self.normalize(name), number), self.day, "phone", name, 0,
                       number, "", self.sender)
@@ -417,7 +456,8 @@ class Session:
 
     def run(self, block):
         handlers = {"save_record": self.save_record, "set_balance": self.set_balance,
-                    "set_job_status": self.set_job_status, "open_order": self.open_order,
+                    "set_job_status": self.set_job_status, "transfer_order": self.transfer_order,
+                    "set_delivery_date": self.set_delivery_date, "open_order": self.open_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
                     "update_stock": self.update_stock,
                     "add_product": self.add_product, "save_note": self.save_note}

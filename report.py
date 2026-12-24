@@ -50,7 +50,7 @@ def section(title, lines):
     return f"*{title}*\n" + ("\n".join(lines) or "لا يوجد")
 
 
-def daily_report(ledger, view, today, payables, months):
+def daily_report(ledger, view, today, payables, months, who):
     now = today.isoformat()
     working = [job for job in view["jobs"] if pending(job, view)]
     status = view["statuses"]
@@ -94,6 +94,14 @@ def daily_report(ledger, view, today, payables, months):
     calls = [f"• {name} — {balance:,} ₪ — كان موعده {due}" for due, name, balance in promised[:TOP]]
     calls += [f"• {name} — {balance:,} ₪ — بلا موعد دفع" for balance, name in undated[:max(0, TOP - len(calls))]]
 
+    followed = [f"• {order_label(job)} — {job.name} — عند {who(job)} — {status[job.key]}"
+                + (f" — الباقي {view['dues'][job.key]:,} ₪" if view["dues"].get(job.key) else "")
+                + f" — آخر تحديث {view['updates'].get(job.key, job.day)}"
+                for job in view["jobs"] if job.kind == "order" and status[job.key] != "تصميم"
+                and (pending(job, view) or view["dues"].get(job.key) and status[job.key] == DELIVERED)]
+    received = sum(row.amount for row in view["receipts"]
+                   if row.kind == "receipt" and row.day >= (today - timedelta(days=1)).isoformat())
+
     late = [job for job in working if job.due and job.due < now]
     due_today = [job for job in working if job.due == now]
     yesterday = (today - timedelta(days=1)).isoformat()
@@ -112,7 +120,7 @@ def daily_report(ledger, view, today, payables, months):
     if not working:
         actions.append("• تسجيل الشغل الجاري كطلبات، ليظهر هنا")
 
-    money = [f"ديون الزبائن: {sum(item[1] for item in debts.values()):,} ₪"] + bank
+    money = [f"المقبوض منذ أمس: {received:,} ₪", f"ديون الزبائن: {sum(item[1] for item in debts.values()):,} ₪"] + bank
     money += [f"• {when.isoformat()} — {name}: {amount:,} ₪" for when, name, amount in soon]
     if soon:
         money.append(f"المطلوب دفعه خلال {DAYS_AHEAD} يومًا: {sum(item[2] for item in soon):,} ₪")
@@ -129,6 +137,7 @@ def daily_report(ledger, view, today, payables, months):
         section(f"عند العمال{' (' + others + ')' if others else ''}",
                 jobs([job for job in working if status[job.key] in {"تنفيذ", "قيد العمل"}])),
         section("جاهز للتسليم", jobs([job for job in working if status[job.key] == "جاهز"])),
+        section("متابعة الطلبات حتى الإغلاق", followed[:15]),
         section("اتصالات التحصيل اليوم", calls),
         section("المال", money),
     ))

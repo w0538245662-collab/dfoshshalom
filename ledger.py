@@ -2,7 +2,7 @@
 
 import os
 import re
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from datetime import date
 
 TAB = "'حركات المطبعة'"
@@ -181,6 +181,8 @@ def project(entries, normalize):
     history = {}
     promises = {}  # customer key -> latest agreed payment date and reason
     phones = {}  # name key -> latest number, for customers and workers alike
+    handlers = {}  # order key -> who follows the order until it is paid
+    updates = {}  # order key -> day of the last change
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
 
     def settle(name_key, balance):
@@ -234,10 +236,27 @@ def project(entries, normalize):
                     # Only the unpaid part is taken off; money already received stays recorded.
                     balance = max(0, previous - dues[job.key])
                     dues[job.key] = 0
+        if entry.kind in {"handler", "reschedule"}:
+            # handler detail: "stage | person | order detail"; reschedule detail: the order detail.
+            stage, person, detail = (entry.detail.split(" | ", 2) if entry.kind == "handler"
+                                     else ("", "", entry.detail))
+            index = next((i for i, job in enumerate(jobs) if job.kind == "order" and job.detail == detail
+                          and normalize(job.name) == key), None)
+            if index is not None:
+                job = jobs[index]
+                updates[job.key] = entry.day
+                if entry.kind == "reschedule":
+                    jobs[index] = replace(job, due=entry.due)
+                else:
+                    handlers[job.key] = person
+                    if stage != statuses[job.key]:
+                        statuses[job.key] = stage
+                        history[job.key].append((stage, entry.day))
         if entry.kind == "price":
             prices[key] = entry
         if entry.kind == "promise":
             promises[key] = entry
+            updates.update({job.key: entry.day for job in jobs if normalize(job.name) == key})
         if entry.kind == "phone":
             phones[key] = entry.detail
         if entry.kind in {"opening", "adjustment", "customer", "debt", "receipt", "check", "job", "order"} or touched:
@@ -248,6 +267,7 @@ def project(entries, normalize):
             if job.kind != "order" or not (job is touched or job.key in before and before[job.key] != dues[job.key]):
                 continue
             number = order_number(job)
+            updates[job.key] = entry.day
             if statuses[job.key] == CANCELLED:
                 paid = job.amount - before.get(job.key, 0)
                 notes.append(f"الرصيد المتبقي على {existing_name}: {balance:,} ₪."
@@ -261,7 +281,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones)
+                phones=phones, handlers=handlers, updates=updates)
 
 
 def is_open(job, view):
@@ -278,7 +298,8 @@ def job_line(job, view):
     due = view["dues"].get(job.key)
     return (f"{job.name} — {order_label(job)} — {job.amount:,} ₪ — الحالة: {view['statuses'][job.key]}"
             + (f" — التسليم {job.due}" if job.due else "")
-            + (f" — الباقي {due:,} ₪" if due else ""))
+            + (f" — الباقي {due:,} ₪" if due else "")
+            + (f" — عند {view['handlers'][job.key]}" if job.key in view["handlers"] else ""))
 
 
 def describe(entry, result):
@@ -308,6 +329,11 @@ def describe(entry, result):
         if numbered:
             return f"طلب رقم {numbered[1]} — {name} ({numbered[2]}) — الحالة الآن: {status}.{note}"
         return f"شغل {entry.name} ({detail}) — الحالة الآن: {status}."
+    if entry.kind == "handler":
+        stage, person, detail = entry.detail.split(" | ", 2)
+        return f"طلب رقم {detail.split(' | ')[0]} — {entry.name} — انتقل إلى {person} للمتابعة. الحالة: {stage}."
+    if entry.kind == "reschedule":
+        return f"طلب رقم {entry.detail.split(' | ')[0]} — {entry.name} — موعد التسليم الآن: {entry.due}."
     if entry.kind == "stock":
         old, new, unit, spec = entry.detail.split(" | ", 3)
         label = entry.name + (f" ({spec})" if spec else "")

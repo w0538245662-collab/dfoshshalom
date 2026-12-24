@@ -18,9 +18,9 @@ from zoneinfo import ZoneInfo
 from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, project)
-from orders import (DESIGN_DONE, DESIGNER_QUESTION, STATUS_PATTERN, STATUS_WORDS, card, design_done,
-                    designer_reply, follow_up, is_order_command,
-                    notices, order_reply, pending)
+from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, STATUS_PATTERN, STATUS_WORDS, card, design_done,
+                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command,
+                    notices, order_reply, pending, responsible, staff_phones)
 from report import REPORT_REQUESTS, daily_report
 
 API_BASE = "https://messengeragent.dev/api/v1"
@@ -28,9 +28,7 @@ send_blocked_until = 0.0
 # Messages are answered one at a time; a redelivery waits, then reuses the first reply.
 message_lock = Lock()
 recent_replies = OrderedDict()
-ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
 REPORT_PHONES = ("+972508885806", "+972538245662")  # the owner and the manager
-PRODUCTION_PHONE = "+972509968991"  # runs the workers
 REPORT_HOURS = range(8, 14)
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
@@ -61,7 +59,7 @@ LEDGER_HELP = (
     "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567\n"
     "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / تنفيذ / جاهز / تم التسليم / ملغي\n"
-    "طلب 5 دفع 200\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
+    "طلب 5 دفع 200\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
     "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
@@ -341,6 +339,8 @@ def ledger_reply(message, event_key, sender):
                         "لإضافة دين آخر: دين جديد | الاسم | المبلغ"), None
             if kind == "phone" and not existing:
                 known = name_matches(normalize_name(name), [worker for worker, _ in ledger.workers()])
+                if len(known) != 1 and detail in ALLOWED_SENDERS:
+                    known = [normalize_name(name)]  # one of the people who run the shop
                 if len(known) != 1:
                     return "لم أجد زبونًا أو عاملًا بهذا الاسم. اكتب الاسم الكامل كما هو مسجّل.", None
                 name = known[0]
@@ -423,10 +423,6 @@ def payables_text():
         return "غير متاح حاليًا"
 
 
-def designer_names(ledger):
-    return [name for name, role in ledger.workers() if normalize_name(role) == "مصمم"]
-
-
 DESIGNER_CREATES = re.compile(r"(?:زبون جديد|طلب جديد|شغل جديد|رقم ?\|).*", re.DOTALL)
 
 
@@ -470,17 +466,21 @@ def designer_answer(message, event_key, sender):
     query = normalize_name(text)
     done = DESIGN_DONE.fullmatch(query) and not text.strip().endswith(("؟", "?"))
     creating = DESIGNER_CREATES.fullmatch(query)
-    if not done and not creating and not DESIGNER_QUESTION.fullmatch(query):
+    order = (not text.strip().endswith(("؟", "?"))
+             and any(pattern.fullmatch(query) for pattern in DESIGNER_ORDER))
+    if not done and not creating and not order and not DESIGNER_QUESTION.fullmatch(query):
         return None  # other people's messages do not touch the sheet
     ledger = sheet_ledger(spreadsheet_id)
     view = project(ledger.read(), normalize_name)
-    if sender not in {view["phones"].get(normalize_name(name)) for name in designer_names(ledger)}:
+    if sender not in {view["phones"].get(normalize_name(name)) for name in designer_names(ledger.workers(), normalize_name)}:
         return None
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     if creating:
         return designer_create(text, ledger, view, event_key, sender, today)
     if done:
         return design_done(query, ledger, view, event_key, sender, today, normalize_name)
+    if order:
+        return designer_order(query, ledger, view, event_key, sender, today, normalize_name)
     return designer_reply(query, view, normalize_name)
 
 
@@ -492,13 +492,13 @@ def send_notices(event_key, api_key, account_id):
     ledger = sheet_ledger(spreadsheet_id)
     entries = ledger.read()
     saved = [entry for entry in entries if entry.key == event_key or entry.key.startswith(event_key + "-")]
-    if not any(entry.kind in {"order", "status", "receipt"} for entry in saved):
+    if not any(entry.kind in {"order", "status", "receipt", "handler"} for entry in saved):
         return []
-    designers = designer_names(ledger)
+    designers = designer_names(ledger.workers(), normalize_name)
     view = project(entries, normalize_name)
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     lines = []
-    for entry, phone, text, who in notices(saved, view, designers, normalize_name, PRODUCTION_PHONE):
+    for entry, phone, text, who in notices(saved, view, designers, normalize_name):
         if not phone:
             name = who.split(" ", 1)[1]
             lines.append(f"لم تُرسل رسالة إلى {who}: رقمه غير مسجّل. اكتب: رقم | {name} | 05...")
@@ -521,33 +521,41 @@ def report_text(ledger, view):
     except ValueError:
         payables = {}
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
-    return daily_report(ledger, view, today, payables, MONTHS)[:4000]
+    designers = designer_names(ledger.workers(), normalize_name)
+    staff = staff_phones(view, designers, normalize_name)
+    return daily_report(ledger, view, today, payables, MONTHS,
+                        lambda job: responsible(job, view, staff, designers, normalize_name)[1])[:4000]
 
 
 def send_daily_report(api_key, account_id):
-    """Send today's report once to each recipient. True when nothing is left to do for now."""
+    """Send today's report and each person's open orders, once each. True when nothing is left for now."""
     now = datetime.now(ZoneInfo("Asia/Jerusalem"))
-    keys = {f"daily-{now:%Y-%m-%d}-{phone[-4:]}": phone for phone in REPORT_PHONES}
-    if now.hour not in REPORT_HOURS or all(key in recent_replies for key in keys):
+    day = f"{now:%Y-%m-%d}"
+    if now.hour not in REPORT_HOURS or f"daily-{day}" in recent_replies:
         return True
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
     sent = {row[0] for row in ledger.chats()}
-    text, complete = None, True
-    for key, phone in keys.items():
-        if key not in sent and key not in recent_replies:
-            text = text or report_text(ledger, project(ledger.read(), normalize_name))
-            try:
-                # The fixed message id gives a repeated attempt the same idempotency key.
-                delivered = send_reply(api_key, account_id, phone[1:] + "@c.us", key, text)
-            except (URLError, OSError) as error:
-                print(f"Daily report not sent ({getattr(error, 'code', 'unavailable')})", flush=True)
-                delivered = False
-            if not delivered:
-                complete = False  # the other recipient still gets theirs
-                continue
-            remember(key, text)
-            ledger.append_chat([key, f"{now:%Y-%m-%d %H:%M}", phone, "التقرير اليومي", text])
-        remember(key, "")
+    view, complete = project(ledger.read(), normalize_name), True
+    report = report_text(ledger, view)
+    messages = [(f"daily-{day}-{phone[-4:]}", phone, "التقرير اليومي", report) for phone in REPORT_PHONES]
+    tasks = daily_tasks(view, designer_names(ledger.workers(), normalize_name), day, normalize_name)
+    messages += [(f"tasks-{day}-{phone[-4:]}", phone, "متابعة الطلبات", text) for phone, text in tasks.items()]
+    for key, phone, title, text in messages:
+        if key in sent or key in recent_replies:
+            continue
+        try:
+            # The fixed message id gives a repeated attempt the same idempotency key.
+            delivered = send_reply(api_key, account_id, phone[1:] + "@c.us", key, text)
+        except (URLError, OSError) as error:
+            print(f"Daily message not sent ({getattr(error, 'code', 'unavailable')})", flush=True)
+            delivered = False
+        if not delivered:
+            complete = False  # the others still get theirs
+            continue
+        remember(key, text)
+        ledger.append_chat([key, f"{now:%Y-%m-%d %H:%M}", phone, title, text])
+    if complete:
+        remember(f"daily-{day}", "")
     return complete
 
 
