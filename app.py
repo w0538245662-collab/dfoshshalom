@@ -317,14 +317,20 @@ def payables_text():
         return "غير متاح حاليًا"
 
 
+def assistant_enabled(message):
+    text = message.get("text")
+    return bool(os.environ.get("ANTHROPIC_API_KEY") and os.environ.get("PRINT_LEDGER_SHEET_ID")
+                and message.get("type") == "text" and isinstance(text, str)
+                and text.strip() and len(text) <= 4000
+                and normalize_name(text) not in DEBT_LIST_REQUESTS)
+
+
 def assistant_reply(message, event_key, sender):
     """Return Claude's reply, or None when the fixed replies should answer instead."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
     text = message.get("text")
-    if (not api_key or not spreadsheet_id or message.get("type") != "text"
-            or not isinstance(text, str) or not text.strip() or len(text) > 4000
-            or normalize_name(text) in DEBT_LIST_REQUESTS):
+    if not assistant_enabled(message):
         return None
     if event_key in recent_replies:
         return recent_replies[event_key]
@@ -503,9 +509,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if reply is None:
             reply = debt_answer(message, balances)
-        if reply is None and message.get("type") == "text" and isinstance(message.get("text"), str):
-            reply = ("لم أجد جوابًا لهذا الطلب في البيانات المسجّلة. "
-                     "اكتب اسم الزبون أو المورد، أو حدّد نوع المعلومة المطلوبة.")
+        if reply is None and assistant_enabled(message):
+            # Claude is temporarily down: the 503 makes MessengerAgent deliver the message again.
+            self.log_error("No answer yet, waiting for redelivery")
+            self.send_error(503)
+            return
         if reply is None:
             self.send_response(204)
             self.end_headers()

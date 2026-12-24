@@ -29,7 +29,8 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 الإجابة عن الأسئلة:
 - أجب من «بيانات المطبعة» أدناه ومن المحادثة فقط. لا تخمّن اسمًا أو مبلغًا أو تاريخًا. إذا كانت المعلومة غير موجودة فقل ذلك بوضوح.
 - إذا كان الاسم غير مطابق ويوجد اسم قريب، فاذكر القريب واسأل إن كان هو المقصود.
-- الرواتب والأرصدة البنكية غير متاحة لك هنا. قل ذلك إذا سُئلت عنها.
+- للمسؤولين الثلاثة صلاحية كاملة على كل البيانات، ومنها الرواتب والأرصدة البنكية. الخانة الفارغة تعني أن المعلومة غير مسجّلة.
+- «قبضة» العامل أو معاشه تعني راتبه.
 
 حفظ البيانات:
 - كل معلومة جديدة عن المطبعة يرسلها المسؤول احفظها فورًا بالأداة المناسبة، دون طلب إذن، ما دامت واضحة. إذا احتوت الرسالة على عدة معلومات فاحفظها كلها.
@@ -221,7 +222,7 @@ def table(rows):
 
 
 def snapshot(ledger, entries, view, now, payables):
-    """Shop data for one answer. Salaries and bank balances are deliberately not read."""
+    """Shop data for one answer. All allowed senders may see all of it, salaries included."""
     moves = [entry for entry in entries if entry.kind != "opening"]
     heading = "الحركات المسجّلة"
     if len(moves) > RECENT_ENTRIES:
@@ -237,7 +238,8 @@ def snapshot(ledger, entries, view, now, payables):
              entry.detail, entry.due) for entry in moves[-RECENT_ENTRIES:]),
         "المنيو — الصنف | الوحدة | السعر | التوصيل | خيارات التوصيل | التركيب:\n" + table(ledger.menu()),
         "المخزون:\n" + table(ledger.inventory()),
-        "العمال — الاسم | الوظيفة:\n" + table(ledger.workers()),
+        "العمال والرواتب:\n" + table(ledger.payroll()),
+        "الأرصدة البنكية:\n" + table(ledger.bank()),
         "الدفعات المستحقة على المطبعة للموردين:\n" + payables,
     ))
 

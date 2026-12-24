@@ -8,6 +8,7 @@ from datetime import date
 TAB = "'حركات المطبعة'"
 MENU_TAB = "'منيو المطبعة'"
 WORKERS_TAB = "'العمال والرواتب'"
+BANK_TAB = "'الأرصدة البنكية'"
 INVENTORY_TAB = "'مخزون المطبعة'"
 CHATS_TITLE = "محادثات واتساب"
 CHATS_TAB = f"'{CHATS_TITLE}'"
@@ -241,14 +242,23 @@ class SheetLedger:
         except Exception as error:
             raise LedgerUnavailable from error
 
-    def inventory(self):
+    def rows(self, cells):
         try:
             return self.values().get(
-                spreadsheetId=self.spreadsheet_id,
-                range=f"{INVENTORY_TAB}!A1:H",
+                spreadsheetId=self.spreadsheet_id, range=cells,
             ).execute().get("values", [])
         except Exception as error:
             raise LedgerUnavailable from error
+
+    def inventory(self):
+        return self.rows(f"{INVENTORY_TAB}!A1:H")
+
+    def payroll(self):
+        """Return the full workers tab, salaries included, with its header row."""
+        return self.rows(f"{WORKERS_TAB}!A1:Z")
+
+    def bank(self):
+        return self.rows(f"{BANK_TAB}!A1:Z")
 
     def chats(self):
         """Return [key, time, sender, question, reply] rows, creating the tab on first use."""
