@@ -57,18 +57,20 @@ def designer_names(workers, normalize):
 
 
 def staff_phones(view, designers, normalize):
-    """Name -> number for the people an order can be given to."""
+    """Name -> number for the people an order can be given to; a second name on a number is a nickname."""
     names = {normalize(name) for name in designers}
+    numbers = ALLOWED_SENDERS | {view["phones"].get(name) for name in names}
     return {key: phone for key, phone in view["phones"].items()
-            if key in names or phone in ALLOWED_SENDERS and key not in view["balances"]}
+            if key in names or phone in numbers and key not in view["balances"]}
 
 
 def find_staff(person, staff):
     spellings = {person, person.removeprefix("الي "), person.removeprefix("אל ")}
     spellings |= {name[1:] for name in spellings if name[0] in "لל"}
     wanted = {skeleton(name) for name in spellings}
-    found = [name for name in staff if skeleton(name) in wanted]
-    return found[0] if len(found) == 1 else None
+    phones = {phone for name, phone in staff.items() if skeleton(name) in wanted}
+    # A nickname leads to the name registered first for that number.
+    return next(name for name, phone in staff.items() if phone in phones) if len(phones) == 1 else None
 
 
 def responsible(job, view, staff, designers, normalize):

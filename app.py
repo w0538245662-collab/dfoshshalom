@@ -339,8 +339,9 @@ def ledger_reply(message, event_key, sender):
                         "لإضافة دين آخر: دين جديد | الاسم | المبلغ"), None
             if kind == "phone" and not existing:
                 known = name_matches(normalize_name(name), [worker for worker, _ in ledger.workers()])
-                if len(known) != 1 and detail in ALLOWED_SENDERS:
-                    known = [normalize_name(name)]  # one of the people who run the shop
+                staff = staff_phones(view, designer_names(ledger.workers(), normalize_name), normalize_name)
+                if len(known) != 1 and detail in ALLOWED_SENDERS | set(staff.values()):
+                    known = [normalize_name(name)]  # one of the people who run the shop, or a nickname
                 if len(known) != 1:
                     return "لم أجد زبونًا أو عاملًا بهذا الاسم. اكتب الاسم الكامل كما هو مسجّل.", None
                 name = known[0]
