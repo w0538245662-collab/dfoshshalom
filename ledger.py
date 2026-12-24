@@ -8,6 +8,10 @@ from datetime import date
 TAB = "'حركات المطبعة'"
 MENU_TAB = "'منيو المطبعة'"
 WORKERS_TAB = "'العمال والرواتب'"
+INVENTORY_TAB = "'مخزون المطبعة'"
+CHATS_TITLE = "محادثات واتساب"
+CHATS_TAB = f"'{CHATS_TITLE}'"
+CHATS_HEADER = ["معرف الرسالة", "الوقت", "المرسل", "الرسالة", "الرد"]
 OPERATIONS = {
     "زبون جديد": "customer",
     "دين جديد": "debt",
@@ -113,7 +117,7 @@ def project(entries, normalize):
         key = normalize(entry.name)
         existing_name, previous = balances.get(key, (entry.name, 0))
         balance = previous
-        if entry.kind == "opening":
+        if entry.kind in {"opening", "adjustment"}:
             balance = entry.amount
         if entry.kind == "debt":
             balance += entry.amount
@@ -127,11 +131,36 @@ def project(entries, normalize):
             jobs.append(entry)
         if entry.kind == "price":
             prices[key] = entry
-        if entry.kind in {"opening", "customer", "debt", "receipt", "check", "job"}:
+        if entry.kind in {"opening", "adjustment", "customer", "debt", "receipt", "check", "job"}:
             balances[key] = (existing_name, balance)
         results[entry.key] = (existing_name, previous, balance)
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs,
                 prices=prices, results=results)
+
+
+def describe(entry, result):
+    """Confirmation text for a saved entry; result is project()["results"][entry.key]."""
+    name, previous, balance = result
+    amount = entry.amount
+    if entry.kind == "receipt":
+        text = (f"{name} — الرصيد قبل القبض: {previous:,} ₪. "
+                f"المقبوض المسجّل: {amount:,} ₪. المتبقي: {balance:,} ₪.")
+        if amount > previous:
+            text += f" المبلغ غير المخصّص لدين: {amount - previous:,} ₪."
+        return text
+    if entry.kind == "debt":
+        return f"{name} — سُجّل دين بقيمة {amount:,} ₪. الرصيد المتبقي {balance:,} ₪."
+    if entry.kind == "check":
+        return f"سُجّل شيك مستلم باسم {name} بقيمة {amount:,} ₪، بانتظار التحصيل."
+    if entry.kind == "job":
+        return f"سُجّل طلب شغل باسم {name} بسعر {amount:,} ₪."
+    if entry.kind == "price":
+        return f"سُجّل سعر {entry.name}: {amount:,} ₪."
+    if entry.kind == "adjustment":
+        return f"{name} — صُحّح الرصيد من {previous:,} ₪ إلى {balance:,} ₪."
+    if entry.kind == "note":
+        return f"حُفظت ملاحظة: {entry.name} — {entry.detail}"
+    return f"سُجّل الزبون {name}."
 
 
 class SheetLedger:
@@ -209,6 +238,45 @@ class SheetLedger:
             ).execute().get("values", [])
             cells = [[str(cell).strip() for cell in row] + ["", ""] for row in rows]
             return [(name, role) for name, role, *_ in cells if name]
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def inventory(self):
+        try:
+            return self.values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{INVENTORY_TAB}!A1:H",
+            ).execute().get("values", [])
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def chats(self):
+        """Return [key, time, sender, question, reply] rows, creating the tab on first use."""
+        try:
+            sheets = self.values() and self.service.spreadsheets()
+            tabs = sheets.get(spreadsheetId=self.spreadsheet_id,
+                              fields="sheets.properties.title").execute().get("sheets", [])
+            if CHATS_TITLE not in {tab["properties"]["title"] for tab in tabs}:
+                sheets.batchUpdate(spreadsheetId=self.spreadsheet_id, body={
+                    "requests": [{"addSheet": {"properties": {"title": CHATS_TITLE}}}]}).execute()
+                self.append_chat(CHATS_HEADER)
+                return []
+            rows = self.values().get(
+                spreadsheetId=self.spreadsheet_id, range=f"{CHATS_TAB}!A2:E",
+            ).execute().get("values", [])
+            return [row for row in rows if len(row) == 5]
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def append_chat(self, row):
+        try:
+            self.values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{CHATS_TAB}!A:E",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [list(row)]},
+            ).execute()
         except Exception as error:
             raise LedgerUnavailable from error
 

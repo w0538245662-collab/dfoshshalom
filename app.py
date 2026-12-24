@@ -5,19 +5,25 @@ import os
 import re
 import time
 import unicodedata
+from collections import OrderedDict
 from datetime import datetime
 from functools import lru_cache
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from ledger import (Entry, LedgerUnavailable, SheetLedger, parse_amount, parse_command,
+from assistant import AssistantUnavailable, claude_client, respond
+from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, parse_amount, parse_command,
                     parse_new_customer, project)
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
+# Messages are answered one at a time; a redelivery waits, then reuses the first reply.
+message_lock = Lock()
+recent_replies = OrderedDict()
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
@@ -236,8 +242,8 @@ def ledger_reply(message, event_key, sender):
         ledger.append_product(name, unit, amount)
         return f"{name} في المنيو بسعر {amount:,} ₪ لكل {unit}، بدون تركيب.", None
 
-    entries = ledger.read()
-    view = project(entries, normalize_name)
+    ledger_entries = ledger.read()
+    view = project(ledger_entries, normalize_name)
     if command:
         kind, name, amount, detail, due, natural_payment = command
         existing = view["balances"].get(normalize_name(name))
@@ -259,23 +265,10 @@ def ledger_reply(message, event_key, sender):
                 name = existing[0]
             day = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
             ledger.append(Entry(event_key, day, kind, name, amount, detail, due, sender))
-            view = project(ledger.read(), normalize_name)
-        saved_name, previous, balance = view["results"][event_key]
-        if kind == "receipt":
-            reply = (f"{saved_name} — الرصيد قبل القبض: {previous:,} ₪. "
-                     f"المقبوض المسجّل: {amount:,} ₪. المتبقي: {balance:,} ₪.")
-            if amount > previous:
-                reply += f" المبلغ غير المخصّص لدين: {amount - previous:,} ₪."
-            return reply, None
-        if kind == "debt":
-            return f"{saved_name} — سُجّل دين بقيمة {amount:,} ₪. الرصيد المتبقي {balance:,} ₪.", None
-        if kind == "check":
-            return f"سُجّل شيك مستلم باسم {saved_name} بقيمة {amount:,} ₪، بانتظار التحصيل.", None
-        if kind == "job":
-            return f"سُجّل طلب شغل باسم {saved_name} بسعر {amount:,} ₪.", None
-        if kind == "price":
-            return f"سُجّل سعر {name}: {amount:,} ₪.", None
-        return f"سُجّل الزبون {saved_name}.", None
+            ledger_entries = ledger.read()
+            view = project(ledger_entries, normalize_name)
+        saved = next(entry for entry in ledger_entries if entry.key == event_key)
+        return describe(saved, view["results"][event_key]), None
 
     if query in {"كم دخل", "المقبوضات", "اجمالي المقبوضات", "كم المقبوضات"}:
         return f"إجمالي المقبوضات المسجّلة: {sum(r.amount for r in view['receipts']):,} ₪.", None
@@ -311,6 +304,54 @@ def ledger_reply(message, event_key, sender):
             ), None
         return "لم أجد طلبًا بهذا الاسم. اكتب اسم الزبون الكامل.", None
     return None, dict(view["balances"].values())
+
+
+def payables_text():
+    try:
+        payables = json.loads(os.environ.get("PRINT_PAYABLES_JSON") or "{}")
+        if not payables:
+            return "لا يوجد"
+        today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+        return "\n\n".join([*dict.fromkeys(payables.values()), monthly_payables(payables, today)])
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return "غير متاح حاليًا"
+
+
+def assistant_reply(message, event_key, sender):
+    """Return Claude's reply, or None when the fixed replies should answer instead."""
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
+    text = message.get("text")
+    if (not api_key or not spreadsheet_id or message.get("type") != "text"
+            or not isinstance(text, str) or not text.strip() or len(text) > 4000
+            or normalize_name(text) in DEBT_LIST_REQUESTS):
+        return None
+    if event_key in recent_replies:
+        return recent_replies[event_key]
+    ledger = sheet_ledger(spreadsheet_id)
+    try:
+        chats = ledger.chats()
+    except LedgerUnavailable:
+        print("Conversation history unavailable", flush=True)
+        chats = []
+    reply = next((row[4] for row in chats if row[0] == event_key), None)
+    if reply is None:
+        now = datetime.now(ZoneInfo("Asia/Jerusalem"))
+        history = [(row[3], row[4]) for row in chats if row[2] == sender]
+        try:
+            reply = respond(claude_client(api_key), ledger, text, event_key, sender, now,
+                            history, payables_text(), normalize_name, name_matches)
+        except AssistantUnavailable:
+            return None
+        try:
+            # Stored before sending, so a redelivery after a restart sends the same text.
+            ledger.append_chat([event_key, now.strftime("%Y-%m-%d %H:%M"), sender, text, reply])
+        except LedgerUnavailable:
+            print("Conversation was not stored", flush=True)
+    recent_replies[event_key] = reply
+    if len(recent_replies) > 200:
+        recent_replies.popitem(last=False)
+    return reply
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -446,8 +487,16 @@ class Handler(BaseHTTPRequestHandler):
         event_key = hashlib.sha256(
             json.dumps([account_id, message["conversationId"], message_id]).encode()
         ).hexdigest()
+        with message_lock:
+            self.answer(message, event_key, sender, api_key, account_id)
+
+    def answer(self, message, event_key, sender, api_key, account_id):
+        message_id = message["id"]
+        balances = None
         try:
-            reply, balances = ledger_reply(message, event_key, sender)
+            reply = assistant_reply(message, event_key, sender)
+            if reply is None:
+                reply, balances = ledger_reply(message, event_key, sender)
         except LedgerUnavailable:
             self.log_error("Print ledger unavailable")
             self.send_error(503)
@@ -485,4 +534,5 @@ if __name__ == "__main__":
             print(f"Print ledger ready ({len(records)} structured records)", flush=True)
         except LedgerUnavailable:
             print("Print ledger unavailable at startup", flush=True)
-    HTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), Handler).serve_forever()
+    print(f"Claude conversation {'on' if os.environ.get('ANTHROPIC_API_KEY') else 'off'}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), Handler).serve_forever()
