@@ -16,8 +16,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, parse_amount, parse_command,
-                    parse_new_customer, project)
+from ledger import (JOB_STATUSES, Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs,
+                    parse_amount, parse_command, parse_new_customer, project)
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
@@ -38,11 +38,22 @@ WORKERS_REQUEST = re.compile(
     r"(?:(?:اسماء|اسامي|قائمة|مين|من|من هم|مين هم)\s+)?"
     r"(?:العمال|الموظفين|عمال المطبعة|موظفين المطبعة|عمال مطبعة السلام)"
 )
+PAY_REQUEST = re.compile(r"(?:كم\s+)?(?:قبضة|قبضه|راتب|معاش)\s+(.+)")
+PAY_LIST_REQUESTS = {"الرواتب", "رواتب العمال", "كم رواتب العمال", "قائمة الرواتب"}
+OPEN_JOBS_REQUESTS = {"الشغل الجديد", "شغل جديد", "ما هو الشغل الجديد", "شو الشغل الجديد", "ايش الشغل الجديد",
+                      "ما الشغل الجديد", "حالة الشغل", "الشغل المفتوح", "قائمة الشغل"}
+JOB_REQUEST = re.compile(r"(?:حالة\s+)?(?:شغل|طلبات|طلب)\s+(.+)")
+JOB_STATUS_UPDATE = re.compile(rf"شغل\s+(.+)\s+({'|'.join(JOB_STATUSES[1:])})")
+# Questions the fixed replies answer without Claude. A bare name is left to the conversation.
+BALANCE_QUESTION = re.compile(r"(?:رصيد|كم|قديش|ديش|اجمالي|مجموع)\s+.+")
+# Fixed replies that mean "not understood"; Claude answers these messages instead.
+UNSURE = ("لم أجد", "وجدت أكثر", "حدّد اسم", "أرسل اسم", "يوجد اسم قريب", "لهذا الزبون", "سجل الد")
 LEDGER_HELP = (
     "للتسجيل، استخدم إحدى الصيغ:\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
     "شغل جديد | الاسم | التفاصيل | السعر | تاريخ التسليم (اختياري)\n"
+    "حالة شغل | الاسم | جاهز\n"
     "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
 )
 
@@ -197,6 +208,59 @@ def sheet_ledger(spreadsheet_id):
     return SheetLedger(spreadsheet_id)
 
 
+def payroll_answer(query, rows):
+    """Answer a salary question from the workers tab, or return None if it is not one."""
+    request = PAY_REQUEST.fullmatch(query)
+    listing = query in PAY_LIST_REQUESTS
+    if not request and not listing:
+        return None
+    header, *rows = rows or [[]]
+    column = next((index for index, title in enumerate(header) if "الراتب" in str(title)), None)
+    if column is None:
+        return "سجل الرواتب غير متاح حاليًا."
+    pay = {}
+    for row in rows:
+        if row and str(row[0]).strip():
+            value = str(row[column]).strip() if len(row) > column else ""
+            digits = value.replace(",", "")
+            pay[str(row[0]).strip()] = f"{int(digits):,} ₪" if digits.isdecimal() else value or "غير مسجّل"
+    if listing:
+        return "الرواتب الشهرية:\n" + "\n".join(f"{name} — {value}" for name, value in pay.items())
+    wanted = request[1]
+    matches = name_matches(wanted, pay) or [
+        name for name in pay if normalize_name(name).split()[0] == wanted]
+    if len(matches) == 1:
+        return f"{matches[0]} — الراتب الشهري: {pay[matches[0]]}"
+    return "وجدت أكثر من عامل بهذا الاسم. اكتب الاسم الكامل." if matches else "لم أجد عاملًا بهذا الاسم."
+
+
+def job_status_reply(text, query, parts, view, ledger, event_key, sender):
+    """Update a job's status from fixed wording, or return None for any other message."""
+    if normalize_name(parts[0]) == "حالة شغل" and len(parts) in {3, 4}:
+        name, status, detail = normalize_name(parts[1]), normalize_name(parts[2]), (parts[3:] or [""])[0]
+        if status not in JOB_STATUSES:
+            return "اكتب إحدى الحالات: " + "، ".join(JOB_STATUSES)
+    else:
+        update = JOB_STATUS_UPDATE.fullmatch(query)
+        if not update or text.strip().endswith(("؟", "?")):
+            return None
+        name, status, detail = update[1], update[2], ""
+    if event_key not in view["results"]:
+        jobs = [job for job in open_jobs(view) if normalize_name(job.name) == name
+                and (not detail or normalize_name(job.detail) == normalize_name(detail))]
+        if not jobs:
+            return "لم أجد شغلًا مفتوحًا بهذا الاسم. اكتب اسم الزبون الكامل."
+        if len(jobs) > 1:
+            return ("لهذا الزبون أكثر من شغل مفتوح:\n" + "\n".join(job.detail for job in jobs)
+                    + "\nاكتب: حالة شغل | الاسم | الحالة | تفاصيل الشغل")
+        day = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+        ledger.append(Entry(event_key, day, "status", jobs[0].name, 0,
+                            f"{status} | {jobs[0].detail}", "", sender))
+    entries = ledger.read()
+    saved = next(entry for entry in entries if entry.key == event_key)
+    return describe(saved, project(entries, normalize_name)["results"][event_key])
+
+
 def ledger_reply(message, event_key, sender):
     text = message.get("text")
     if message.get("type") != "text" or not isinstance(text, str):
@@ -226,6 +290,8 @@ def ledger_reply(message, event_key, sender):
         return "عمال مطبعة السلام:\n" + "\n".join(
             f"{name} — {role}" if role else name for name, role in workers
         ), None
+    if PAY_REQUEST.fullmatch(query) or query in PAY_LIST_REQUESTS:
+        return payroll_answer(query, ledger.payroll()), None
     if adding_product:
         if len(parts) != 4 or not 2 <= len(parts[1]) <= 120 or not 1 <= len(parts[2]) <= 45:
             return "اكتب: منتج جديد | الاسم | الوحدة | السعر", None
@@ -270,6 +336,13 @@ def ledger_reply(message, event_key, sender):
         saved = next(entry for entry in ledger_entries if entry.key == event_key)
         return describe(saved, view["results"][event_key]), None
 
+    status_reply = job_status_reply(text, query, parts, view, ledger, event_key, sender)
+    if status_reply:
+        return status_reply, None
+    if query in OPEN_JOBS_REQUESTS:
+        jobs = open_jobs(view)[-20:]
+        return ("الشغل المفتوح:\n" + "\n".join(job_line(job, view) for job in jobs)
+                if jobs else "لا يوجد شغل مفتوح مسجّل."), None
     if query in {"كم دخل", "المقبوضات", "اجمالي المقبوضات", "كم المقبوضات"}:
         return f"إجمالي المقبوضات المسجّلة: {sum(r.amount for r in view['receipts']):,} ₪.", None
     if query in {"الشيكات المستلمة", "الشكات المستلمة", "شيكات مستلمة"}:
@@ -293,15 +366,12 @@ def ledger_reply(message, event_key, sender):
             entry = view["prices"][normalize_name(matches[0])]
             return f"{entry.name} — السعر المسجّل: {entry.amount:,} ₪.", None
         return "حدّد اسم البند المسجّل لعرض سعره.", None
-    job = re.fullmatch(r"(?:شغل|طلبات|طلب)\s+(.+)", query)
+    job = JOB_REQUEST.fullmatch(query)
     if job:
         matches = name_matches(job[1], list(dict.fromkeys(entry.name for entry in view["jobs"])))
         if len(matches) == 1:
             records = [entry for entry in view["jobs"] if entry.name == matches[0]]
-            return "\n".join(
-                f"{row.name} — {row.detail} — {row.amount:,} ₪" + (f" — التسليم {row.due}" if row.due else "")
-                for row in records[-5:]
-            ), None
+            return "\n".join(job_line(row, view) for row in records[-5:]), None
         return "لم أجد طلبًا بهذا الاسم. اكتب اسم الزبون الكامل.", None
     return None, dict(view["balances"].values())
 
@@ -323,6 +393,59 @@ def assistant_enabled(message):
                 and message.get("type") == "text" and isinstance(text, str)
                 and text.strip() and len(text) <= 4000
                 and normalize_name(text) not in DEBT_LIST_REQUESTS)
+
+
+def remember(event_key, reply):
+    recent_replies[event_key] = reply
+    if len(recent_replies) > 200:
+        recent_replies.popitem(last=False)
+
+
+def quick_reply(message, event_key, sender):
+    """Answer clear fixed wording without spending Claude credit; None leaves it to Claude."""
+    if not assistant_enabled(message) or event_key in recent_replies:
+        return None
+    text = message["text"]
+    query = normalize_name(text)
+    try:
+        opening = parse_new_customer(text)
+        command = opening or parse_command(text, normalize_name)
+    except ValueError:
+        return None
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    entries = ledger.read()
+    if any(entry.key.startswith(event_key + "-") for entry in entries):
+        return None  # Claude already saved something from this message.
+    view = project(entries, normalize_name)
+    if command and event_key not in view["results"]:
+        kind, name = command[:2]
+        known = normalize_name(name) in view["balances"]
+        close = name_matches(normalize_name(name), [item[0] for item in view["balances"].values()])
+        if opening and (known or close or len(name.split()) > 2):
+            return None  # A longer "name" may be a sentence.
+        if kind == "customer" and known or kind != "price" and close and not known:
+            return None
+        if not opening and command[5] and not known:
+            return None
+    fixed = (command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
+             or query in PAY_LIST_REQUESTS or query in OPEN_JOBS_REQUESTS
+             or JOB_REQUEST.fullmatch(query) or re.match(r"سعر\s", query)
+             or BALANCE_QUESTION.fullmatch(query) or query in {"المقبوضات", "الشيكات المستلمة"})
+    if not fixed:
+        return None
+    reply, balances = ledger_reply(message, event_key, sender)
+    if reply is None and BALANCE_QUESTION.fullmatch(query):
+        reply = debt_answer(message, balances)
+    if reply is None or reply.startswith(UNSURE):
+        return None
+    try:
+        # Kept with the conversation so that Claude understands a follow-up question.
+        now = datetime.now(ZoneInfo("Asia/Jerusalem"))
+        ledger.append_chat([event_key, now.strftime("%Y-%m-%d %H:%M"), sender, text, reply])
+    except LedgerUnavailable:
+        print("Conversation was not stored", flush=True)
+    remember(event_key, reply)
+    return reply
 
 
 def assistant_reply(message, event_key, sender):
@@ -354,9 +477,7 @@ def assistant_reply(message, event_key, sender):
             ledger.append_chat([event_key, now.strftime("%Y-%m-%d %H:%M"), sender, text, reply])
         except LedgerUnavailable:
             print("Conversation was not stored", flush=True)
-    recent_replies[event_key] = reply
-    if len(recent_replies) > 200:
-        recent_replies.popitem(last=False)
+    remember(event_key, reply)
     return reply
 
 
@@ -500,7 +621,8 @@ class Handler(BaseHTTPRequestHandler):
         message_id = message["id"]
         balances = None
         try:
-            reply = assistant_reply(message, event_key, sender)
+            reply = (quick_reply(message, event_key, sender)
+                     or assistant_reply(message, event_key, sender))
             if reply is None:
                 reply, balances = ledger_reply(message, event_key, sender)
         except LedgerUnavailable:

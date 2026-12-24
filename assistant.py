@@ -10,7 +10,7 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import Entry, describe, project
+from ledger import JOB_STATUSES, Entry, describe, job_line, open_jobs, project
 
 MODEL = "claude-opus-5-6"
 MAX_TURNS = 6
@@ -20,7 +20,7 @@ REPLY_LIMIT = 4000
 CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "job"}
 KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
-    "job": "طلب شغل", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد",
+    "job": "طلب شغل", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -35,11 +35,12 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 حفظ البيانات:
 - كل معلومة جديدة عن المطبعة يرسلها المسؤول احفظها فورًا بالأداة المناسبة، دون طلب إذن، ما دامت واضحة. إذا احتوت الرسالة على عدة معلومات فاحفظها كلها.
 - السؤال ليس معلومة للحفظ. «فلان دفع 100؟» سؤال، و«فلان دفع 100» معلومة.
-- save_record للزبائن والديون والمقبوضات والشيكات المستلمة وطلبات الشغل والأسعار. add_product لصنف جديد في المنيو. set_balance لتصحيح رصيد خاطئ فقط. save_note لأي معلومة أخرى مفيدة، مثل موعد أو توضيح أن اسمين لجهة واحدة.
+- save_record للزبائن والديون والمقبوضات والشيكات المستلمة وطلبات الشغل والأسعار. add_product لصنف جديد في المنيو. set_job_status لتغيير حالة شغل مسجّل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. save_note لأي معلومة أخرى مفيدة، مثل موعد أو توضيح أن اسمين لجهة واحدة.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
 - إذا كان الاسم غير مسجّل، فلا تضع new_customer=true إلا إذا قال المسؤول إنه زبون جديد أو أكّد ذلك. غير ذلك اسأل أولًا.
 - «باقي عليه كذا» لزبون مسجّل يصف رصيده وليس دينًا إضافيًا. قارنه بالرصيد، وإذا اختلف فاسأل هل هو دين إضافي أم تصحيح.
 - لا تستخدم set_balance إلا إذا طلب المسؤول التصحيح صراحة وذكر الرصيد الصحيح.
+- في المخزون: «وصل» أو «ضيف» تعني add، و«استعملنا» أو «خلص» أو «بعنا» تعني remove، و«صار عندي» أو «تصحيح» أو «العدد الصحيح» تعني set. إذا لم يتضح هل العدد إضافة أم المجموع الموجود فاسأل. إذا كان للصنف أكثر من مقاس ولم يُذكر المقاس فاسأل أيها المقصود.
 - إذا رفضت الأداة الحفظ فاشرح السبب واسأل عما ينقص.
 - لا تقل إنك حفظت شيئًا إلا إذا نجحت الأداة. النظام يضيف سطر تأكيد لكل ما حُفظ قبل ردك، فلا تكرّر التأكيد. إذا لم يبقَ ما تقوله بعد الحفظ فاكتب فقط: تم.
 - لا يمكنك حذف سجل، ولا إرسال رسائل لأشخاص آخرين، ولا تذكير أحد لاحقًا. لا تَعِد بذلك."""
@@ -66,6 +67,11 @@ TOOLS = [
         "new_customer": {"type": "boolean",
                          "description": "true فقط إذا صرّح المسؤول أنه زبون جديد أو أكّد ذلك"},
     }),
+    tool("set_job_status", "يغيّر حالة طلب شغل مسجّل.", {
+        "name": {**TEXT, "description": "اسم الزبون كما هو مسجّل"},
+        "job_detail": {**TEXT, "description": "تفاصيل الشغل كما هي مسجّلة حرفيًا"},
+        "status": {"type": "string", "enum": list(JOB_STATUSES)},
+    }),
     tool("set_balance", "يصحّح رصيد زبون مسجّل بعد طلب صريح من المسؤول.", {
         "name": TEXT,
         "current_balance": {"type": "integer", "description": "الرصيد المسجّل الآن في البيانات"},
@@ -76,6 +82,16 @@ TOOLS = [
         "name": TEXT,
         "unit": {**TEXT, "description": "وحدة البيع، مثل قطعة أو متر مربع"},
         "price": {"type": "integer", "description": "السعر بالشيكل للوحدة"},
+    }),
+    tool("update_stock", "يعدّل كمية صنف في مخزون المطبعة أو يضيف صنفًا جديدًا إليه.", {
+        "item": {**TEXT, "description": "اسم الصنف كما هو في المخزون، أو اسم الصنف الجديد"},
+        "spec": {**TEXT, "description": "المواصفة أو المقاس كما هو في المخزون، أو نص فارغ"},
+        "change": {"type": "string", "enum": ["add", "remove", "set"],
+                   "description": "add كمية وصلت، remove كمية خرجت، set العدد الموجود فعليًا الآن"},
+        "quantity": {"type": "number"},
+        "new_item": {"type": "boolean", "description": "true فقط لصنف أو مقاس غير موجود في المخزون"},
+        "unit": {**TEXT, "description": "الوحدة، مثل رول أو قطعة. مطلوبة مع الصنف الجديد"},
+        "category": {**TEXT, "description": "فئة الصنف الجديد، أو نص فارغ"},
     }),
     tool("save_note", "يحفظ معلومة عامة لا تناسب الأدوات الأخرى.", {
         "subject": {**TEXT, "description": "الاسم أو الموضوع باختصار"},
@@ -106,6 +122,17 @@ def check_amount(value, low=1):
     if type(value) is not int or not low <= value <= 100_000_000:
         raise ValueError("المبلغ غير صالح.")
     return value
+
+
+def stock_number(value):
+    """Return a whole number as int, and None for an empty or unreadable cell."""
+    try:
+        number = round(float(str(value).replace(",", "")), 3)
+    except ValueError:
+        return None
+    if not 0 <= number <= 1_000_000:
+        return None
+    return int(number) if number == int(number) else number
 
 
 class Session:
@@ -170,6 +197,21 @@ class Session:
                 raise ValueError(f"«{name}» غير مسجّل. لم يُحفظ شيء. اسأل هل هو زبون جديد.")
         return self.write(entry)
 
+    def set_job_status(self, name, job_detail, status):
+        if status not in JOB_STATUSES:
+            raise ValueError("الحالة غير صالحة.")
+        view = project(self.ledger.read(), self.normalize)
+        jobs = [job for job in view["jobs"] if self.normalize(job.name) == self.normalize(name)]
+        job = next((job for job in reversed(jobs) if job.detail == job_detail), None)
+        if job is None:
+            known = "، ".join(job.detail for job in jobs[-5:]) or "لا يوجد"
+            raise ValueError(f"لم أجد هذا الشغل. المسجّل لهذا الزبون: {known}. لم يتغير شيء.")
+        entry = Entry(self.key("status", job.key, status), self.day, "status", job.name, 0,
+                      f"{status} | {job.detail}", "", self.sender)
+        if entry.key in view["results"]:
+            return self.confirm(describe(entry, view["results"][entry.key]))
+        return self.write(entry)
+
     def set_balance(self, name, current_balance, new_balance, reason):
         check_amount(new_balance, 0)
         reason = clean(reason, 2, 500, "السبب")
@@ -198,6 +240,68 @@ class Session:
         self.ledger.append_product(name, unit, price)
         return self.confirm(line)
 
+    def stock_rows(self):
+        """Return (sheet row number, padded cells) for each stocked item."""
+        return [(number, [str(cell).strip() for cell in row] + [""] * (8 - len(row)))
+                for number, row in enumerate(self.ledger.inventory(), 1)
+                if number > 1 and row and str(row[0]).strip()]
+
+    def find_stock(self, item, spec):
+        same = [row for row in self.stock_rows() if self.normalize(row[1][0]) == self.normalize(item)]
+        exact = [row for row in same if self.normalize(row[1][2]) == self.normalize(spec)]
+        return exact, same
+
+    def apply_stock(self, entry):
+        """Bring the inventory tab in line with a stock entry; safe to repeat."""
+        old, new, unit, spec = entry.detail.split(" | ", 3)
+        exact, _ = self.find_stock(entry.name, spec)
+        if not exact and not old:
+            self.ledger.append_stock(entry.name, entry.due, spec, stock_number(new), unit, entry.day)
+        elif exact and stock_number(exact[0][1][3]) == stock_number(old) and old != new:
+            self.ledger.set_stock(exact[0][0], stock_number(new), entry.day)
+
+    def update_stock(self, item, spec, change, quantity, new_item, unit, category):
+        item = clean(item, 2, 120, "الصنف").replace("|", "/")
+        spec = clean(spec, 0, 200, "المواصفة").replace("|", "/")
+        amount = stock_number(quantity)
+        if type(quantity) not in (int, float) or amount is None or change != "set" and amount == 0:
+            raise ValueError("الكمية غير صالحة.")
+        if change not in {"add", "remove", "set"}:
+            raise ValueError("نوع التعديل غير صالح.")
+        key = self.key("stock", self.normalize(item), self.normalize(spec), change, amount)
+        view = project(self.ledger.read(), self.normalize)
+        if key in view["results"]:
+            raise ValueError("هذا التعديل محفوظ من الرسالة نفسها. لم يتكرر.")
+        exact, same = self.find_stock(item, spec)
+        if new_item:
+            if exact or change == "remove":
+                raise ValueError("الصنف بهذا المقاس موجود في المخزون، أو لا كمية له لتُخصم. لم يتغير شيء.")
+            old, new = "", amount
+            unit = clean(unit, 1, 45, "الوحدة").replace("|", "/")
+            category = clean(category, 0, 120, "الفئة")
+        else:
+            found = exact or ([] if spec else same)
+            if len(found) != 1:
+                known = "، ".join(f"{row[0]} ({row[2]})" for _, row in same or self.stock_rows()[:30])
+                raise ValueError(f"لم أحدد الصنف. الموجود في المخزون: {known or 'لا يوجد'}. لم يتغير شيء.")
+            cells = found[0][1]
+            item, spec, unit, category = cells[0], cells[2], cells[4], ""
+            old = stock_number(cells[3])
+            if old is None and change != "set":
+                raise ValueError("كمية هذا الصنف غير مسجّلة. اسأل عن العدد الموجود الآن. لم يتغير شيء.")
+            if change == "remove" and amount > old:
+                raise ValueError(f"المسجّل {old} {unit} فقط. لم يتغير شيء.")
+            new = stock_number({"add": (old or 0) + amount, "remove": (old or 0) - amount, "set": amount}[change])
+            old = 0 if old is None else old
+        entry = Entry(key, self.day, "stock", item, 0, f"{old} | {new} | {unit} | {spec}", category, self.sender)
+        # The log row comes first: respond() finishes the change if the next step fails.
+        confirmation = self.write(entry)
+        self.apply_stock(entry)
+        exact, _ = self.find_stock(item, spec)
+        if not exact or stock_number(exact[0][1][3]) != new:
+            raise ValueError("سُجّل التعديل لكن العدد لم يظهر في جدول المخزون. أخبر المسؤول أن يراجعه.")
+        return confirmation
+
     def save_note(self, subject, text):
         subject = clean(subject, 2, 120, "الموضوع")
         text = clean(text, 2, 1000, "الملاحظة")
@@ -209,6 +313,8 @@ class Session:
 
     def run(self, block):
         handlers = {"save_record": self.save_record, "set_balance": self.set_balance,
+                    "set_job_status": self.set_job_status,
+                    "update_stock": self.update_stock,
                     "add_product": self.add_product, "save_note": self.save_note}
         try:
             content, failed = handlers[block.name](**block.input), False
@@ -236,6 +342,8 @@ def snapshot(ledger, entries, view, now, payables):
         f"{heading} — التاريخ | النوع | الاسم | المبلغ | التفاصيل | التسليم:\n" + table(
             (entry.day, KIND_NAMES.get(entry.kind, entry.kind), entry.name, entry.amount,
              entry.detail, entry.due) for entry in moves[-RECENT_ENTRIES:]),
+        "الشغل المفتوح (غير المسلَّم) وحالته:\n"
+        + ("\n".join(job_line(job, view) for job in open_jobs(view)) or "لا يوجد"),
         "المنيو — الصنف | الوحدة | السعر | التوصيل | خيارات التوصيل | التركيب:\n" + table(ledger.menu()),
         "المخزون:\n" + table(ledger.inventory()),
         "العمال والرواتب:\n" + table(ledger.payroll()),
@@ -280,6 +388,9 @@ def respond(client, ledger, text, event_key, sender, now, history, payables, nor
     session = Session(ledger, event_key, sender, now.date().isoformat(), normalize, match)
     earlier = [describe(entry, view["results"][entry.key])
                for entry in entries if entry.key.startswith(event_key + "-")]
+    for entry in entries:
+        if entry.kind == "stock" and entry.key.startswith(event_key + "-"):
+            session.apply_stock(entry)
     data = snapshot(ledger, entries, view, now, payables)
     if earlier:
         data += "\n\nحُفظ من الرسالة الأخيرة نفسها في محاولة سابقة، فلا تحفظه مجددًا:\n" + "\n".join(earlier)

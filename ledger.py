@@ -23,6 +23,7 @@ OPERATIONS = {
     "طلب جديد": "job",
     "تسجيل سعر": "price",
 }
+JOB_STATUSES = ("جديد", "قيد العمل", "جاهز", "تم التسليم")
 AMOUNT = re.compile(r"([0-9٠-٩۰-۹]+|[0-9٠-٩۰-۹]{1,3}(?:[,٬.][0-9٠-٩۰-۹]{3})+)(?:\s*(?:₪|شيكل|شكل))?")
 PAYMENT = re.compile(r"(.+?)\s+(?:دفع|دافع|دافِع)\s+(.+)")
 # Plain wording such as "سجل <name> زبون جديد باقي حساب عليه 22.400" or "زبون جديد <name>".
@@ -112,6 +113,7 @@ def project(entries, normalize):
     checks = []
     jobs = []
     prices = {}
+    statuses = {}
     for entry in entries:
         if entry.key in results:
             continue
@@ -130,13 +132,30 @@ def project(entries, normalize):
             checks.append(entry)
         if entry.kind == "job":
             jobs.append(entry)
+            statuses[entry.key] = JOB_STATUSES[0]
+        if entry.kind == "status":
+            # detail is "status | job detail"; it applies to the latest such job so far.
+            status, _, detail = entry.detail.partition(" | ")
+            job = next((job for job in reversed(jobs)
+                        if normalize(job.name) == key and job.detail == detail), None)
+            if job:
+                statuses[job.key] = status
         if entry.kind == "price":
             prices[key] = entry
         if entry.kind in {"opening", "adjustment", "customer", "debt", "receipt", "check", "job"}:
             balances[key] = (existing_name, balance)
         results[entry.key] = (existing_name, previous, balance)
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs,
-                prices=prices, results=results)
+                prices=prices, results=results, statuses=statuses)
+
+
+def open_jobs(view):
+    return [job for job in view["jobs"] if view["statuses"][job.key] != JOB_STATUSES[-1]]
+
+
+def job_line(job, view):
+    return (f"{job.name} — {job.detail} — {job.amount:,} ₪ — الحالة: {view['statuses'][job.key]}"
+            + (f" — التسليم {job.due}" if job.due else ""))
 
 
 def describe(entry, result):
@@ -155,6 +174,15 @@ def describe(entry, result):
         return f"سُجّل شيك مستلم باسم {name} بقيمة {amount:,} ₪، بانتظار التحصيل."
     if entry.kind == "job":
         return f"سُجّل طلب شغل باسم {name} بسعر {amount:,} ₪."
+    if entry.kind == "status":
+        status, _, detail = entry.detail.partition(" | ")
+        return f"شغل {entry.name} ({detail}) — الحالة الآن: {status}."
+    if entry.kind == "stock":
+        old, new, unit, spec = entry.detail.split(" | ", 3)
+        label = entry.name + (f" ({spec})" if spec else "")
+        if not old:
+            return f"أُضيف إلى المخزون: {label} — {new} {unit}."
+        return f"المخزون — {label}: كان {old}، والآن {new} {unit}."
     if entry.kind == "price":
         return f"سُجّل سعر {entry.name}: {amount:,} ₪."
     if entry.kind == "adjustment":
@@ -252,6 +280,27 @@ class SheetLedger:
 
     def inventory(self):
         return self.rows(f"{INVENTORY_TAB}!A1:H")
+
+    def set_stock(self, row, quantity, day):
+        try:
+            self.values().batchUpdate(spreadsheetId=self.spreadsheet_id, body={
+                "valueInputOption": "RAW",
+                "data": [{"range": f"{INVENTORY_TAB}!D{row}", "values": [[quantity]]},
+                         {"range": f"{INVENTORY_TAB}!G{row}", "values": [[day]]}]}).execute()
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def append_stock(self, item, category, spec, quantity, unit, day):
+        try:
+            self.values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{INVENTORY_TAB}!A:H",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [[item, category, spec, quantity, unit, "", day, ""]]},
+            ).execute()
+        except Exception as error:
+            raise LedgerUnavailable from error
 
     def payroll(self):
         """Return the full workers tab, salaries included, with its header row."""
