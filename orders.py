@@ -4,11 +4,11 @@ import re
 from datetime import date, timedelta
 
 from ledger import (CANCELLED, DELIVERED, JOB_STATUSES, Entry, describe, is_open, job_line, order_label,
-                    order_number, order_work, parse_amount, project)
+                    order_number, order_work, parse_amount, parse_due, project)
 
 STATUS_WORDS = {status: status for status in JOB_STATUSES} | {
     "قيد العمل": "تنفيذ", "للتصميم": "تصميم", "التصميم": "تصميم", "للتنفيذ": "تنفيذ", "التنفيذ": "تنفيذ",
-    "تسلم": DELIVERED, "انلغي": CANCELLED, "الغاء": CANCELLED,
+    "تسلم": DELIVERED, "تم التركيب": DELIVERED, "ركبناه": DELIVERED, "تركب": DELIVERED, "انلغي": CANCELLED, "الغاء": CANCELLED,
 }
 STATUS_PATTERN = "|".join(sorted(STATUS_WORDS, key=len, reverse=True))
 CARD = re.compile(r"(?:بطاقة|طلب|حالة طلب)\s+(?:رقم\s+)?(\d+)")
@@ -16,6 +16,7 @@ NOTE = re.compile(r"(?:سند تسليم|سند|ارسالية)\s+(?:رقم\s+)?
 STATUS = re.compile(rf"طلب\s+(?:رقم\s+)?(\d+)\s+({STATUS_PATTERN})")
 PAID = re.compile(r"طلب\s+(?:رقم\s+)?(\d+)\s+(?:مدفوع|دفع كامل|دفع الباقي)")
 PAYMENT = re.compile(r"طلب\s+(?:رقم\s+)?(\d+)\s+(?:دفع|قبضنا|استلمنا)\s+(.+)")
+PAY_DATE = re.compile(r"طلب\s+(?:رقم\s+)?(\d+)\s+موعد(?: الدفع| دفع)?\s+(\S+)")
 LISTS = {
     "خطة التحصيل": "collect", "التحصيل": "collect", "قائمة التحصيل": "collect", "مواعيد الدفع": "collect",
     "ملخص": "summary", "ملخص الشغل": "summary", "ملخص اليوم": "summary", "وضع الشغل": "summary",
@@ -113,18 +114,86 @@ def collection_list(view, today):
 def is_order_command(text, query):
     if text.strip().endswith(("؟", "?")) and not (CARD.fullmatch(query) or query in LISTS):
         return False
-    return query in LISTS or any(pattern.fullmatch(query) for pattern in (CARD, NOTE, STATUS, PAID, PAYMENT))
+    return query in LISTS or any(pattern.fullmatch(query) for pattern in (CARD, NOTE, STATUS, PAID, PAY_DATE, PAYMENT))
 
 
-def notices(entries, view, designers, normalize):
+DESIGN_DONE = re.compile(r"(?:(?:طلب|تصميم)\s+)?(?:رقم\s+)?(\d{1,5})?\s*(?:التصميم\s+)?(?:جاهز|خلص|خلصت|خلصته)"
+                         r"(?:\s+(?:التصميم|تصميم))?(?:\s+(?:طلب\s+)?(?:رقم\s+)?(\d{1,5}))?")
+DESIGNER_QUESTION = re.compile(r".*(?:رقم|هاتف|تلفون|طلب|بطاقة|زبون)\D*(\d{1,5})\D*")
+
+
+def customer_phone(job, view, normalize):
+    phone = view["phones"].get(normalize(job.name))
+    return f"هاتف الزبون: 0{phone[4:]}" if phone else "هاتف الزبون: غير مسجّل، اطلبه من مدير العمال"
+
+
+def designer_reply(query, view, normalize):
+    """What the designer may see about one order: the work and the contact, never money."""
+    job = find_order(view, DESIGNER_QUESTION.fullmatch(query)[1])
+    if job is None or not pending(job, view):
+        return "لا يوجد طلب مفتوح بهذا الرقم."
+    return (f"طلب رقم {order_number(job)}\nالزبون: {job.name}\n{customer_phone(job, view, normalize)}\n"
+            f"الشغل: {order_work(job)}\nالمرحلة: {view['statuses'][job.key]}"
+            + (f"\nموعد التسليم: {job.due}" if job.due else ""))
+
+
+def design_done(query, ledger, view, event_key, sender, today, normalize):
+    """The designer finished: the order moves on to production. Changes nothing else."""
+    if event_key not in view["results"]:
+        match = DESIGN_DONE.fullmatch(query)
+        number = match[1] or match[2]
+        waiting = [job for job in view["jobs"] if order_number(job) and view["statuses"][job.key] == "تصميم"]
+        chosen = [job for job in waiting if not number or order_number(job) == int(number)]
+        if len(chosen) != 1:
+            listed = "\n".join(f"{order_label(job)} — {job.name}" for job in waiting[-20:]) or "لا يوجد"
+            return f"لم أحدد الطلب. الطلبات التي عندك للتصميم:\n{listed}\nاكتب مثلًا: طلب 5 جاهز"
+        ledger.append(Entry(event_key, today, "status", chosen[0].name, 0, f"تنفيذ | {chosen[0].detail}", "", sender))
+    entry = next(entry for entry in ledger.read() if entry.key == event_key)
+    number = entry.detail.split(" | ")[1]
+    return f"شكرًا. التصميم للطلب {number} ({entry.name}) جاهز، وانتقل الطلب إلى التنفيذ."
+
+
+def follow_up(entries, view, today, normalize):
+    """Ask for the money, or for a payment date, once the work is with the customer."""
+    lines = []
+    for job in view["jobs"]:
+        due = view["dues"].get(job.key)
+        if not due or view["statuses"][job.key] != DELIVERED:
+            continue
+        number = order_number(job)
+        if not any(entry.kind == "status" and entry.detail.endswith(f" | {job.detail}")
+                   or entry.kind == "receipt" and normalize(entry.name) == normalize(job.name) for entry in entries):
+            continue
+        promise = view["promises"].get(normalize(job.name))
+        if promise and promise.due >= today:
+            continue
+        lines.append(f"الطلب {number} يبقى مفتوحًا: الباقي {due:,} ₪. هل دفع الزبون؟\nدفع كل المبلغ: طلب {number} مدفوع\n"
+                     f"دفع جزءًا: طلب {number} دفع 200\nلم يدفع، ما تاريخ الدفع؟ طلب {number} موعد 30/12/2026")
+    return lines
+
+
+def notices(entries, view, designers, normalize, production):
     """Messages that follow from just-saved entries: (entry, phone or None, text, who)."""
     result = []
     for entry in entries:
         if entry.kind == "order":
             text = (f"مطبعة السلام — طلب جديد للتصميم\nطلب رقم {order_number(entry)}\nالزبون: {entry.name}\n"
-                    f"الشغل: {order_work(entry)}" + (f"\nموعد التسليم: {entry.due}" if entry.due else ""))
+                    f"{customer_phone(entry, view, normalize)}\nالشغل: {order_work(entry)}" + (f"\nموعد التسليم: {entry.due}" if entry.due else ""))
             for name in designers:
+                if view["phones"].get(normalize(name)) == entry.source:
+                    continue  # opened by the designer
                 result.append((entry, view["phones"].get(normalize(name)), text, f"المصمم {name}"))
+        if entry.kind == "status" and entry.detail.startswith("تنفيذ | ") and entry.source != production:
+            detail = entry.detail.partition(" | ")[2]
+            job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail
+                        and normalize(job.name) == normalize(entry.name)), None)
+            if job and view["statuses"][job.key] == "تنفيذ":
+                number = order_number(job)
+                text = (f"مطبعة السلام — طلب جاهز للتنفيذ\nطلب رقم {number}\nالزبون: {job.name}\n"
+                        f"{customer_phone(job, view, normalize)}\nالشغل: {order_work(job)}"
+                        + (f"\nموعد التسليم: {job.due}" if job.due else "")
+                        + f"\nالباقي للدفع: {view['dues'][job.key]:,} ₪\nعند الانتهاء اكتب: طلب {number} جاهز")
+                result.append((entry, production, text, "مدير العمال"))
         if entry.kind == "status" and entry.detail.startswith("جاهز | "):
             detail = entry.detail.partition(" | ")[2]
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail
@@ -156,7 +225,7 @@ def order_reply(query, ledger, view, event_key, sender, today, normalize):
         return collection_list(view, today)
     if query in LISTS:
         return order_list(LISTS[query], view, today)
-    match = next(found for pattern in (CARD, NOTE, STATUS, PAID, PAYMENT) if (found := pattern.fullmatch(query)))
+    match = next(found for pattern in (CARD, NOTE, STATUS, PAID, PAY_DATE, PAYMENT) if (found := pattern.fullmatch(query)))
     job = find_order(view, match[1])
     if job is None:
         return f"لا يوجد طلب برقم {int(match[1])}."
@@ -165,6 +234,13 @@ def order_reply(query, ledger, view, event_key, sender, today, normalize):
     if match.re is NOTE:
         return delivery_note(job, view, today)
     if event_key not in view["results"]:
+        if match.re is PAY_DATE:
+            try:
+                entry = Entry(event_key, today, "promise", job.name, 0, "", parse_due(match[2]), sender)
+            except ValueError as error:
+                return str(error)
+            ledger.append(entry)
+            return describe(entry, project(ledger.read(), normalize)["results"][event_key])
         status = STATUS_WORDS[match[2]] if match.re is STATUS else None
         problem = refusal(job, view, status)
         if problem:

@@ -18,7 +18,9 @@ from zoneinfo import ZoneInfo
 from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, project)
-from orders import STATUS_PATTERN, STATUS_WORDS, card, is_order_command, notices, order_reply, pending
+from orders import (DESIGN_DONE, DESIGNER_QUESTION, STATUS_PATTERN, STATUS_WORDS, card, design_done,
+                    designer_reply, follow_up, is_order_command,
+                    notices, order_reply, pending)
 from report import REPORT_REQUESTS, daily_report
 
 API_BASE = "https://messengeragent.dev/api/v1"
@@ -28,6 +30,7 @@ message_lock = Lock()
 recent_replies = OrderedDict()
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
 REPORT_PHONES = ("+972508885806", "+972538245662")  # the owner and the manager
+PRODUCTION_PHONE = "+972509968991"  # runs the workers
 REPORT_HOURS = range(8, 14)
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
@@ -58,7 +61,7 @@ LEDGER_HELP = (
     "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567\n"
     "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / تنفيذ / جاهز / تم التسليم / ملغي\n"
-    "طلب 5 دفع 200\nطلب 5 مدفوع\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
+    "طلب 5 دفع 200\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
     "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
@@ -420,6 +423,67 @@ def payables_text():
         return "غير متاح حاليًا"
 
 
+def designer_names(ledger):
+    return [name for name, role in ledger.workers() if normalize_name(role) == "مصمم"]
+
+
+DESIGNER_CREATES = re.compile(r"(?:زبون جديد|طلب جديد|شغل جديد|رقم ?\|).*", re.DOTALL)
+
+
+def designer_create(text, ledger, view, event_key, sender, today):
+    """Let the designer open a customer or an order, or add a customer's number. Replies show no balances."""
+    try:
+        opening = parse_new_customer(text)
+        kind, name, amount, detail, due, _, deposit, *phone = (
+            (*opening, "", "", False, 0) if opening else parse_command(text, normalize_name) or [""] * 7)
+    except ValueError as error:
+        return str(error)
+    if kind not in {"customer", "order", "phone"}:
+        return ("يمكنك كتابة:\nزبون جديد | الاسم\nرقم | الاسم | 0501234567\n"
+                "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567")
+    if event_key not in view["results"]:
+        key = normalize_name(name)
+        if key in {normalize_name(worker) for worker, _ in ledger.workers()}:
+            return "هذا اسم عامل في المطبعة. اكتب اسم الزبون."
+        existing = view["balances"].get(key)
+        if existing and kind == "customer":
+            return f"{existing[0]} مسجّل مسبقًا. لفتح طلب له: طلب جديد | الاسم | التفاصيل | السعر"
+        close = [] if existing else name_matches(key, [item[0] for item in view["balances"].values()])
+        if close:
+            return f"يوجد اسم قريب مسجّل: {close[0]}. اكتب الاسم الكامل للتمييز بينهما."
+        if kind == "phone" and not existing:
+            return "لم أجد زبونًا بهذا الاسم. افتحه أولًا: زبون جديد | الاسم"
+        name = existing[0] if existing else name
+        ledger.append(*(order_entries(event_key, today, name, amount, detail, deposit, due, sender, view, *phone)
+                        if kind == "order" else [Entry(event_key, today, kind, name, amount, detail, due, sender)]))
+    saved = next(entry for entry in ledger.read() if entry.key == event_key)
+    if saved.kind == "order":
+        return f"فُتح طلب رقم {order_number(saved)} — {saved.name}. المرحلة: تصميم. عند الانتهاء اكتب: طلب {order_number(saved)} جاهز"
+    return describe(saved, project(ledger.read(), normalize_name)["results"][event_key])
+
+
+def designer_answer(message, event_key, sender):
+    """Answer the designer about one order or take "ready"; None for anyone or anything else."""
+    text, spreadsheet_id = message.get("text"), os.environ.get("PRINT_LEDGER_SHEET_ID")
+    if message.get("type") != "text" or not isinstance(text, str) or len(text) > 1000 or not spreadsheet_id:
+        return None
+    query = normalize_name(text)
+    done = DESIGN_DONE.fullmatch(query) and not text.strip().endswith(("؟", "?"))
+    creating = DESIGNER_CREATES.fullmatch(query)
+    if not done and not creating and not DESIGNER_QUESTION.fullmatch(query):
+        return None  # other people's messages do not touch the sheet
+    ledger = sheet_ledger(spreadsheet_id)
+    view = project(ledger.read(), normalize_name)
+    if sender not in {view["phones"].get(normalize_name(name)) for name in designer_names(ledger)}:
+        return None
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    if creating:
+        return designer_create(text, ledger, view, event_key, sender, today)
+    if done:
+        return design_done(query, ledger, view, event_key, sender, today, normalize_name)
+    return designer_reply(query, view, normalize_name)
+
+
 def send_notices(event_key, api_key, account_id):
     """Tell the designer or the customer about what this message saved; return lines for the sender."""
     spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
@@ -428,11 +492,13 @@ def send_notices(event_key, api_key, account_id):
     ledger = sheet_ledger(spreadsheet_id)
     entries = ledger.read()
     saved = [entry for entry in entries if entry.key == event_key or entry.key.startswith(event_key + "-")]
-    if not any(entry.kind in {"order", "status"} for entry in saved):
+    if not any(entry.kind in {"order", "status", "receipt"} for entry in saved):
         return []
-    designers = [name for name, role in ledger.workers() if normalize_name(role) == "مصمم"]
+    designers = designer_names(ledger)
+    view = project(entries, normalize_name)
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     lines = []
-    for entry, phone, text, who in notices(saved, project(entries, normalize_name), designers, normalize_name):
+    for entry, phone, text, who in notices(saved, view, designers, normalize_name, PRODUCTION_PHONE):
         if not phone:
             name = who.split(" ", 1)[1]
             lines.append(f"لم تُرسل رسالة إلى {who}: رقمه غير مسجّل. اكتب: رقم | {name} | 05...")
@@ -446,7 +512,7 @@ def send_notices(event_key, api_key, account_id):
         if sent is False:
             raise URLError("notice not accepted")
         lines.append(f"أُرسلت رسالة إلى {who}." if sent else f"تعذّر إرسال رسالة إلى {who}. راجع رقمه.")
-    return lines
+    return lines + follow_up(saved, view, today, normalize_name)
 
 
 def report_text(ledger, view):
@@ -719,7 +785,7 @@ class Handler(BaseHTTPRequestHandler):
             or not isinstance(message, dict)
             or message.get("direction") != "inbound"
             or message.get("fromMe") is not False
-            or sender not in ALLOWED_SENDERS
+            or sender is None
         ):
             self.send_response(204)
             self.end_headers()
@@ -733,8 +799,29 @@ class Handler(BaseHTTPRequestHandler):
         event_key = hashlib.sha256(
             json.dumps([account_id, message["conversationId"], message_id]).encode()
         ).hexdigest()
+        if sender not in ALLOWED_SENDERS:
+            self.answer_designer(message, event_key, sender, api_key, account_id)
+            return
+
         with message_lock:
             self.answer(message, event_key, sender, api_key, account_id)
+
+    def answer_designer(self, message, event_key, sender, api_key, account_id):
+        try:
+            with message_lock:
+                reply = designer_answer(message, event_key, sender)
+                if reply is not None:
+                    reply = "\n".join([reply, *send_notices(event_key, api_key, account_id)])
+                sent = reply is None or send_reply(
+                    api_key, account_id, message["conversationId"], message["id"], reply)
+        except (LedgerUnavailable, URLError, OSError) as error:
+            self.log_error("Designer reply failed (%s)", type(error).__name__)
+            sent = False
+        if not sent:
+            self.send_error(503)
+            return
+        self.send_response(204 if reply is None else 200)
+        self.end_headers()
 
     def answer(self, message, event_key, sender, api_key, account_id):
         message_id = message["id"]
