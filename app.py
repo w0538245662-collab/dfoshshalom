@@ -26,6 +26,11 @@ MONTHLY_PAYABLES = re.compile(
     r"(?=.*(?:هذا الشهر|هالشهر))(?=.*(?:ادفع|ندفع|مستحق|دفعات|شكات|شيكات)).+"
 )
 DEBT_TOTAL_REQUEST = re.compile(r"(?:كم\s+)?(?:اجمالي|مجموع|كل)\s+(?:الديون|الديونات|ديون المديونين)")
+WORKERS_REQUEST = re.compile(
+    r"(?:(?:ارسل|ارسلي|ابعث|ابعثلي|اعطيني|اعطني|هات|بدي|اريد|ما هي|شو|ايش)\s+(?:لي\s+)?)?"
+    r"(?:(?:اسماء|اسامي|قائمة|مين|من|من هم|مين هم)\s+)?"
+    r"(?:العمال|الموظفين|عمال المطبعة|موظفين المطبعة|عمال مطبعة السلام)"
+)
 LEDGER_HELP = (
     "للتسجيل، استخدم إحدى الصيغ:\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
@@ -192,9 +197,19 @@ def ledger_reply(message, event_key, sender):
     spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
     parts = [field.strip() for field in text.split("|")]
     adding_product = normalize_name(parts[0]) == "منتج جديد"
+    asking_workers = WORKERS_REQUEST.fullmatch(query)
     if not spreadsheet_id:
+        if asking_workers:
+            return "سجل العمال غير متاح حاليًا.", None
         return ("التسجيل الدائم غير متاح حاليًا." if command or adding_product else None), None
     ledger = sheet_ledger(spreadsheet_id)
+    if asking_workers:
+        workers = ledger.workers()
+        if not workers:
+            return "لا يوجد عمال مسجّلون.", None
+        return "عمال مطبعة السلام:\n" + "\n".join(
+            f"{name} — {role}" if role else name for name, role in workers
+        ), None
     if adding_product:
         if len(parts) != 4 or not 2 <= len(parts[1]) <= 120 or not 1 <= len(parts[2]) <= 45:
             return "اكتب: منتج جديد | الاسم | الوحدة | السعر", None

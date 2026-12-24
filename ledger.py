@@ -7,6 +7,7 @@ from datetime import date
 
 TAB = "'حركات المطبعة'"
 MENU_TAB = "'منيو المطبعة'"
+WORKERS_TAB = "'العمال والرواتب'"
 OPERATIONS = {
     "زبون جديد": "customer",
     "دين جديد": "debt",
@@ -174,6 +175,18 @@ class SheetLedger:
                 range=f"{MENU_TAB}!A2:F",
                 valueRenderOption="UNFORMATTED_VALUE",
             ).execute().get("values", [])
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def workers(self):
+        """Return (name, role) pairs; salary columns are deliberately not fetched."""
+        try:
+            rows = self.values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{WORKERS_TAB}!A2:B",
+            ).execute().get("values", [])
+            cells = [[str(cell).strip() for cell in row] + ["", ""] for row in rows]
+            return [(name, role) for name, role, *_ in cells if name]
         except Exception as error:
             raise LedgerUnavailable from error
 
