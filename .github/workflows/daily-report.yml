@@ -1,0 +1,16 @@
+name: Daily report
+# Wakes the service each morning. The service itself decides whether today's report is still due,
+# so the extra runs (GitHub may start late, and the clock changes in summer) never send twice.
+on:
+  schedule:
+    - cron: "10 5 * * *"
+    - cron: "10 6 * * *"
+    - cron: "10 7 * * *"
+    - cron: "10 9 * * *"
+permissions: {}
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: curl --fail --silent --show-error --max-time 120 --retry 4 --retry-delay 20 --retry-all-errors -X POST https://dfoshshalom.onrender.com/daily
