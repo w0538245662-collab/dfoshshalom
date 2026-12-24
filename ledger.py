@@ -30,7 +30,8 @@ JOB_STATUSES = ("جديد", "تصميم", "تنفيذ", "جاهز", DELIVERED, C
 # An "order" is a numbered card, stored as detail "number | work"; its price is charged to the
 # customer. The older "job" kind has no number and never changed a balance.
 ORDER_DETAIL = re.compile(r"(\d+) \| (.+)", re.DOTALL)
-ORDER_RECEIPT = re.compile(r"طلب رقم (\d+)")
+# The payment method may follow: "طلب رقم 5 | نقدا".
+ORDER_RECEIPT = re.compile(r"طلب رقم (\d+)(?: \| .+)?", re.DOTALL)
 AMOUNT = re.compile(r"([0-9٠-٩۰-۹]+|[0-9٠-٩۰-۹]{1,3}(?:[,٬.][0-9٠-٩۰-۹]{3})+)(?:\s*(?:₪|شيكل|شكل))?")
 PAYMENT = re.compile(r"(.+?)\s+(?:دفع|دافع|دافِع)\s+(.+)")
 # Plain wording such as "سجل <name> زبون جديد باقي حساب عليه 22.400" or "زبون جديد <name>".

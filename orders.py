@@ -3,7 +3,7 @@
 import re
 from datetime import date, timedelta
 
-from ledger import (CANCELLED, DELIVERED, JOB_STATUSES, Entry, describe, is_open, job_line, order_label,
+from ledger import (CANCELLED, DELIVERED, JOB_STATUSES, ORDER_RECEIPT, Entry, describe, is_open, job_line, order_label,
                     order_number, order_work, parse_amount, parse_due, project)
 
 # The people who run the shop; anyone else is a customer or a worker.
@@ -19,7 +19,23 @@ N = r"(?:طلب|הזמנה)\s+(?:(?:رقم|מספר)\s+)?(\d+)"
 CARD = re.compile(r"(?:بطاقة|طلب|حالة طلب)\s+(?:رقم\s+)?(\d+)")
 NOTE = re.compile(r"(?:سند تسليم|سند|ارسالية)\s+(?:رقم\s+)?(\d+)")
 STATUS = re.compile(rf"{N}\s+({STATUS_PATTERN})")
-PAID = re.compile(rf"{N}\s+(?:مدفوع|دفع كامل|دفع الباقي|دفع كل المبلغ|שילם הכל|שילם כל התשלום|שולם|שולמה)")
+METHODS = {"كاش": "نقدا", "نقدا": "نقدا", "نقدي": "نقدا", "במזומן": "نقدا", "מזומן": "نقدا", "cash": "نقدا",
+           "تحويل": "تحويل بنكي", "بتحويل": "تحويل بنكي", "بالتحويل": "تحويل بنكي", "تحويل بنكي": "تحويل بنكي", "حوالة": "تحويل بنكي",
+           "בהעברה": "تحويل بنكي", "העברה": "تحويل بنكي", "בהעברה בנקאית": "تحويل بنكي", "העברה בנקאית": "تحويل بنكي",
+           "בביט": "بيت", "ביט": "بيت", "אצלי": "المبلغ مع المستلم", "הכסף אצלי": "المبلغ مع المستلم",
+           "معي": "المبلغ مع المستلم", "عندي": "المبلغ مع المستلم", "المبلغ معي": "المبلغ مع المستلم"}
+METHOD = "|".join(sorted(METHODS, key=len, reverse=True))
+BY = rf"(?:,?\s+(?P<method>{METHOD}))?\.?"
+CUSTOMER = r"(?:الزبون|زبون|הלקוח|הלקוחה|לקוח)"
+ALL = r"(?:كامل|الباقي|كل الباقي|الكل|كل المبلغ|المبلغ كامل|הכל|כל התשלום|את הכל|את כל התשלום|כל הסכום|את כל הסכום)"
+PAYS = r"(?:دفع|دفعت|שילם|שילמה)"
+SUM = r"(?P<sum>[\d,.٬]*\d)(?:\s*(?:₪|شيكل|شكل|שקל|שקלים|ש[\"״']?ח))?"
+PAID = re.compile(rf"{N}\s+(?:مدفوع|(?:{CUSTOMER}\s+)?{PAYS}\s+{ALL}|שולם|שולמה){BY}")
+# "The customer paid 50 in cash", said by whoever has the order; the number is needed only with several orders.
+# "I charged the customer 50 in cash" is money received only when it says how; without that it may be a debt.
+CHARGED = re.compile(rf"(?:{N}\s+)?(?:חייבתי|גביתי|קיבלתי|قبضت|استلمت)\s+(?:את\s+ה|מה|من\s+ال)?(?:לקוח|הלקוח|زبون)\s+"
+                     rf"{SUM},?\s+(?P<method>{METHOD})\.?(?:\s+(?:على\s+|על\s+)?{N})?")
+OWN_PAYMENT = re.compile(rf"{CUSTOMER}\s+{PAYS}\s+(?:{ALL}|{SUM}){BY}(?:\s+(?:على\s+|על\s+)?{N})?")
 # Closing says both things at once: the work is with the customer and all the money was received.
 CLOSE = re.compile(rf"{N}\s+(?:مغلق|اغلاق|سكر|سكرنا|تسكر|تسكير|סגור|סגורה|נסגר|נסגרה|לסגור|סגירה)")
 DELIVERY_DATE = re.compile(rf"{N}\s+(?:تسليم|موعد التسليم|موعد تسليم|מסירה)\s+(\S+)")
@@ -29,10 +45,10 @@ TRANSFERS = (
     re.compile(rf"(?:تحويل|حول|להעביר|העבר)\s+(?:את\s+ה)?{N}\s+(?P<who>[^\d|]{{2,40}})"),
     re.compile(rf"{FOLLOW}\s+(?P<who>[^\d|]{{2,40}}?)(?:\s+{N})?"),
 )
-PAYMENT = re.compile(rf"{N}\s+(?:دفع|قبضنا|استلمنا|שילם)\s+(.+)")
+PAYMENT = re.compile(rf"{N}\s+(?:{CUSTOMER}\s+)?(?:{PAYS}|قبضنا|استلمنا)\s+(?:{SUM}{BY}|.+)")
 PAY_DATE = re.compile(rf"{N}\s+موعد(?: الدفع| دفع)?\s+(\S+)")
-FIXED = (CARD, NOTE, STATUS, PAID, CLOSE, DELIVERY_DATE, PAY_DATE, *TRANSFERS, PAYMENT)
-DESIGNER_ORDER = (PAID, CLOSE, PAY_DATE, *TRANSFERS, PAYMENT)
+FIXED = (CARD, NOTE, STATUS, PAID, CLOSE, DELIVERY_DATE, PAY_DATE, *TRANSFERS, PAYMENT, OWN_PAYMENT, CHARGED)
+DESIGNER_ORDER = (PAID, CLOSE, DELIVERY_DATE, PAY_DATE, *TRANSFERS, PAYMENT, OWN_PAYMENT, CHARGED)
 LISTS = {
     "خطة التحصيل": "collect", "التحصيل": "collect", "قائمة التحصيل": "collect", "مواعيد الدفع": "collect",
     "ملخص": "summary", "ملخص الشغل": "summary", "ملخص اليوم": "summary", "وضع الشغل": "summary",
@@ -102,10 +118,10 @@ def transfer_entry(job, person, view, staff, designers, key, day, sender, normal
 
 
 def daily_tasks(view, designers, today, normalize):
-    """Phone -> the morning message about the orders that person must bring to a close."""
+    """Phone -> the morning message about the orders that person has now, the designer included."""
     staff, groups = staff_phones(view, designers, normalize), {}
     for job in view["jobs"]:
-        if job.kind == "order" and is_open(job, view) and view["statuses"][job.key] != "تصميم":
+        if job.kind == "order" and is_open(job, view):
             phone, _ = responsible(job, view, staff, designers, normalize)
             if phone:
                 groups.setdefault(phone, []).append(job)
@@ -114,19 +130,23 @@ def daily_tasks(view, designers, today, normalize):
         lines = []
         for job in jobs[:20]:
             due, promise = view["dues"].get(job.key, 0), view["promises"].get(normalize(job.name))
-            working = pending(job, view)
+            working, design = pending(job, view), view["statuses"][job.key] == "تصميم"
             lines.append(f"• {order_label(job)} — {job.name}\nالحالة: {view['statuses'][job.key]}"
                          + (f"\nموعد التسليم: {job.due or 'غير محدد'}" + (" (فات الموعد)" if job.due and job.due < today else "")
                             if working else "")
-                         + (f"\nالباقي: {due:,} ₪ — موعد الدفع: {promise.due if promise else 'غير محدد'}"
+                         + ("" if design else f"\nالباقي: {due:,} ₪ — موعد الدفع: {promise.due if promise else 'غير محدد'}"
                             + (" (فات الموعد)" if promise and promise.due < today else "") if due else "\nمدفوع بالكامل"))
-        number = order_number(jobs[0])
+        later = [job for job in jobs if view["statuses"][job.key] != "تصميم"]
+        number = order_number((later or jobs)[0])
+        help_text = (f"أين وصل: طلب {number} جاهز، أو: طلب {number} تم التركيب\n"
+                     f"متى ينتهي: طلب {number} تسليم 30/12/2026\nمتى يدفع الزبون: طلب {number} موعد 30/12/2026\n"
+                     f"دفع الزبون: طلب {number} دفع 200 كاش\nدفع كل المبلغ وانتهى: طلب {number} مغلق" if later else
+                     f"انتهى التصميم: طلب {number} جاهز\nمتى ينتهي: طلب {number} تسليم 30/12/2026")
         messages[phone] = "\n\n".join((
             f"صباح الخير. الطلبات التي عندك للمتابعة ({len(jobs)}):", *lines,
             *([f"و{len(jobs) - 20} غيرها"] if len(jobs) > 20 else []),
-            f"حدّث كل طلب اليوم. أمثلة على الطلب {number}:\nأين وصل: طلب {number} جاهز، أو: طلب {number} تم التركيب\n"
-            f"متى ينتهي: طلب {number} تسليم 30/12/2026\nمتى يدفع الزبون: طلب {number} موعد 30/12/2026\n"
-            f"دفع كل المبلغ وانتهى: طلب {number} مغلق"))[:4000]
+            f"حدّث كل طلب اليوم: ماذا أنجزت، ومتى ينتهي؟ أمثلة على الطلب {number}:\n{help_text}\n"
+            f"تحويله إلى شخص آخر: طلب {number} متابعة ثم الاسم"))[:4000]
     return messages
 
 
@@ -262,10 +282,10 @@ def designer_order(query, ledger, view, event_key, sender, today, normalize):
     reply = order_reply(query, ledger, view, event_key, sender, today, normalize)
     entry = next((entry for entry in ledger.read() if entry.key == event_key), None)
     if entry and entry.kind == "receipt" and not CLOSE.fullmatch(query):
-        number = int(entry.detail.removeprefix("طلب رقم "))
+        number = int(ORDER_RECEIPT.fullmatch(entry.detail)[1])
         view = project(ledger.read(), normalize)
         return (f"سُجّل قبض {entry.amount:,} ₪ على الطلب {number}. "
-                f"الباقي على الطلب: {view['dues'][find_order(view, number).key]:,} ₪.")
+                f"الباقي على الطلب: {view['dues'][find_order(view, number).key]:,} ₪." + closed_line(view, event_key, number))
     if entry and entry.kind == "promise":
         return f"{entry.name} — موعد الدفع: {entry.due}."
     return reply
@@ -357,24 +377,75 @@ def transfer(match, ledger, view, event_key, sender, today, normalize):
     if event_key not in view["results"]:
         designers = designer_names(ledger.workers(), normalize)
         staff = staff_phones(view, designers, normalize)
-        jobs = [job for job in view["jobs"] if job.kind == "order" and is_open(job, view)]
         if match[2 if match.re is TRANSFERS[2] else 1]:
             number = match[2 if match.re is TRANSFERS[2] else 1]
             job = find_order(view, number)
             if job is None:
                 return f"لا يوجد طلب برقم {int(number)}."
         else:
-            own = [job for job in jobs if responsible(job, view, staff, designers, normalize)[0] == sender]
-            if len(own) != 1:
-                listed = "\n".join(f"{order_label(job)} — {job.name}" for job in own[-20:]) or "لا يوجد"
-                return f"لم أحدد الطلب. الطلبات التي عندك:\n{listed}\nاكتب رقم الطلب، مثلًا: طلب 5 متابعة ثم الاسم"
-            job = own[0]
+            job, question = own_order(ledger, view, sender, normalize)
+            if job is None:
+                return question + "طلب 5 متابعة ثم الاسم"
         try:
             ledger.append(transfer_entry(job, match["who"], view, staff, designers, event_key, today, sender, normalize))
         except ValueError as error:
             return str(error)
     saved = next(entry for entry in ledger.read() if entry.key == event_key)
     return describe(saved, (saved.name, 0, 0, ""))
+
+
+def own_order(ledger, view, sender, normalize, wanted=lambda job: True):
+    """The only open order this person follows: (order, None), or (None, a question with the list)."""
+    designers = designer_names(ledger.workers(), normalize)
+    staff = staff_phones(view, designers, normalize)
+    own = [job for job in view["jobs"] if job.kind == "order" and is_open(job, view) and wanted(job)
+           and responsible(job, view, staff, designers, normalize)[0] == sender]
+    if len(own) == 1:
+        return own[0], None
+    listed = "\n".join(f"{order_label(job)} — {job.name}" for job in own[-20:]) or "لا يوجد"
+    return None, f"لم أحدد الطلب. الطلبات التي عندك:\n{listed}\nاكتب رقم الطلب، مثلًا: "
+
+
+def closed_line(view, event_key, number):
+    return (f"\nالطلب {number} مغلق: تم التسليم والدفع بالكامل. إذا بقي شغل، اكتب: طلب {number} تنفيذ"
+            if event_key + "+closed" in view["results"] else "")
+
+
+def pay(match, ledger, view, event_key, sender, today, normalize):
+    """Record money for one order. The last payment closes an order that is past design."""
+    if event_key not in view["results"]:
+        given = (match[match.re.groups] if match.re is OWN_PAYMENT else
+                 match[1] or match[match.re.groups] if match.re is CHARGED else match[1])
+        if given:
+            job = find_order(view, given)
+            if job is None:
+                return f"لا يوجد طلب برقم {int(given)}."
+        else:
+            job, question = own_order(ledger, view, sender, normalize, lambda job: view["dues"][job.key])
+            if job is None:
+                return question + "طلب 5 دفع 200 كاش"
+        problem = refusal(job, view)
+        if problem:
+            return problem
+        due, number = view["dues"][job.key], order_number(job)
+        everything = match.re is PAID or match.re is OWN_PAYMENT and not match["sum"]
+        if not everything and not match["sum"]:
+            return f"اكتب المبلغ بالأرقام، وبعده كاش أو تحويل. مثلًا: طلب {number} دفع 200 كاش"
+        try:
+            amount = due if everything else parse_amount(match["sum"])
+        except ValueError as error:
+            return str(error)
+        if amount > due:
+            return f"الباقي على الطلب {number} هو {due:,} ₪ فقط. لم يُسجّل شيء."
+        method = METHODS.get(match["method"])
+        rows = [Entry(event_key, today, "receipt", job.name, amount,
+                      f"طلب رقم {number}" + (f" | {method}" if method else ""), "", sender)]
+        if amount == due and view["statuses"][job.key] not in {"تصميم", DELIVERED}:
+            rows.append(Entry(event_key + "+closed", today, "status", job.name, 0, f"{DELIVERED} | {job.detail}", "", sender))
+        ledger.append(*rows)
+        view = project(ledger.read(), normalize)
+    saved = next(entry for entry in ledger.read() if entry.key == event_key)
+    return describe(saved, view["results"][event_key]) + closed_line(view, event_key, ORDER_RECEIPT.fullmatch(saved.detail)[1])
 
 
 def close(job, ledger, view, event_key, sender, today):
@@ -404,6 +475,8 @@ def order_reply(query, ledger, view, event_key, sender, today, normalize):
     match = next(found for pattern in FIXED if (found := pattern.fullmatch(query)))
     if match.re in TRANSFERS:
         return transfer(match, ledger, view, event_key, sender, today, normalize)
+    if match.re in (PAID, PAYMENT, OWN_PAYMENT, CHARGED):
+        return pay(match, ledger, view, event_key, sender, today, normalize)
     job = find_order(view, match[1])
     if job is None:
         return f"لا يوجد طلب برقم {int(match[1])}."
@@ -430,22 +503,11 @@ def order_reply(query, ledger, view, event_key, sender, today, normalize):
                 return str(error)
             ledger.append(entry)
             return describe(entry, project(ledger.read(), normalize)["results"][event_key])
-        status = STATUS_WORDS[match[2]] if match.re is STATUS else None
+        status = STATUS_WORDS[match[2]]
         problem = refusal(job, view, status)
         if problem:
             return problem
-        if status:
-            entry = Entry(event_key, today, "status", job.name, 0, f"{status} | {job.detail}", "", sender)
-        else:
-            due = view["dues"][job.key]
-            try:
-                amount = due if match.re is PAID else parse_amount(match[2])
-            except ValueError as error:
-                return str(error)
-            if amount > due:
-                return f"الباقي على الطلب {order_number(job)} هو {due:,} ₪ فقط. لم يُسجّل شيء."
-            entry = Entry(event_key, today, "receipt", job.name, amount,
-                          f"طلب رقم {order_number(job)}", "", sender)
+        entry = Entry(event_key, today, "status", job.name, 0, f"{status} | {job.detail}", "", sender)
         ledger.append(entry)
         view = project(ledger.read(), normalize)
         return describe(entry, view["results"][event_key])
