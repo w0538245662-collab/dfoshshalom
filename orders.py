@@ -95,7 +95,8 @@ def responsible(job, view, staff, designers, normalize):
     """(phone, name) of whoever follows this order now; the production manager when nobody was named."""
     name = view["handlers"].get(job.key)
     design = {normalize(designer) for designer in designers}
-    if name and (view["statuses"][job.key] == "تصميم" or normalize(name) not in design):
+    # Handed over for design, an order moves on when that is done; handed over later, it stays until it is paid.
+    if name and (view["statuses"][job.key] == "تصميم" or normalize(name) not in design or view["given"][job.key] != "تصميم"):
         return staff.get(normalize(name)), name
     if view["statuses"][job.key] == "تصميم":
         return next(((staff.get(name), name) for name in design), (None, "المصمم"))
@@ -110,11 +111,9 @@ def transfer_entry(job, person, view, staff, designers, key, day, sender, normal
     if not is_open(job, view):
         raise ValueError(f"الطلب {order_number(job)} مغلق أو ملغي. لم يتغير شيء.")
     stage = view["statuses"][job.key]
-    if name in {normalize(designer) for designer in designers}:
-        stage = "تصميم"
-    elif stage == "تصميم":
+    if stage == "تصميم" and name not in {normalize(designer) for designer in designers}:
         stage = "تنفيذ"
-    if view["handlers"].get(job.key) == name and stage == view["statuses"][job.key]:
+    if responsible(job, view, staff, designers, normalize)[0] == staff[name] and stage == view["statuses"][job.key]:
         raise ValueError(f"الطلب {order_number(job)} موجود عند {name} الآن.")
     return Entry(key, day, "handler", job.name, 0, f"{stage} | {name} | {job.detail}", "", sender)
 

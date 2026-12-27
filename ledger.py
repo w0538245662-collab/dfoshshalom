@@ -200,6 +200,7 @@ def project(entries, normalize):
     promises = {}  # customer key -> latest agreed payment date and reason
     phones = {}  # name key -> latest number, for customers and workers alike
     handlers = {}  # order key -> who follows the order until it is paid
+    given = {}  # order key -> its stage when it was handed to that person
     updates = {}  # order key -> day of the last change
     tasks = {}  # number -> open task
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
@@ -267,7 +268,7 @@ def project(entries, normalize):
                 if entry.kind == "reschedule":
                     jobs[index] = replace(job, due=entry.due)
                 else:
-                    handlers[job.key] = person
+                    handlers[job.key], given[job.key] = person, stage
                     if stage != statuses[job.key]:
                         statuses[job.key] = stage
                         history[job.key].append((stage, entry.day))
@@ -304,7 +305,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, handlers=handlers, updates=updates, tasks=tasks)
+                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks)
 
 
 def is_open(job, view):

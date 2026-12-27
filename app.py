@@ -18,10 +18,10 @@ from zoneinfo import ZoneInfo
 
 import board
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, former_customers, job_line, open_jobs, order_entries,
+from ledger import (CANCELLED, ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, former_customers, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project)
-from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS_PATTERN, STATUS_WORDS, card, design_done,
-                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command, is_task_command,
+from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
+                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, find_order, is_order_command, is_task_command,
                     notices, order_reply, pending, responsible, staff_phones,
                     WORK_REQUESTS, task_reply, work_lines)
 from report import (EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, daily_report, evening_report,
@@ -491,7 +491,8 @@ def designer_answer(message, event_key, sender):
     creating = DESIGNER_CREATES.fullmatch(query)
     order = (not text.strip().endswith(("؟", "?"))
              and any(pattern.fullmatch(query) for pattern in DESIGNER_ORDER))
-    if not asking_site and not done and not creating and not order and not DESIGNER_QUESTION.fullmatch(query):
+    moving = STATUS.fullmatch(query)
+    if not asking_site and not done and not creating and not order and not moving and not DESIGNER_QUESTION.fullmatch(query):
         return None  # other people's messages do not touch the sheet
     ledger = sheet_ledger(spreadsheet_id)
     view = project(ledger.read(), normalize_name)
@@ -502,6 +503,13 @@ def designer_answer(message, event_key, sender):
         return site_link(sender)
     if creating:
         return designer_create(text, ledger, view, event_key, sender, today)
+    if moving:  # an order handed to the designer after the design is theirs to move on, up to the payment
+        job, designers = find_order(view, moving[1]), designer_names(ledger.workers(), normalize_name)
+        if (job and view["statuses"][job.key] != "تصميم" and STATUS_WORDS[moving[2]] != CANCELLED and responsible(
+                job, view, staff_phones(view, designers, normalize_name), designers, normalize_name)[0] == sender):
+            return designer_order(query, ledger, view, event_key, sender, today, normalize_name)
+        if not done:
+            return None
     if done:
         return design_done(query, ledger, view, event_key, sender, today, normalize_name)
     if order:
@@ -1006,17 +1014,18 @@ class Handler(BaseHTTPRequestHandler):
         def matches(phone=""):
             return hmac.compare_digest(code.encode(), board.short_code(secret, phone).encode())
 
+        names, designers = {}, []
+        if secret and re.fullmatch("[a-z0-9]{8}", code) and "+" + who not in ALLOWED_SENDERS:
+            try:
+                names = open_site(EVENING_PHONES[0], nonce, "").staff
+                designers = designer_phones(*site_snapshot)
+            except LedgerUnavailable:
+                pass
         if secret and matches():
-            allowed = "+" + who in ALLOWED_SENDERS
+            allowed = "+" + who in ALLOWED_SENDERS or "+" + who in designers
         else:
-            allowed, who = False, ""
-            if secret and re.fullmatch("[a-z0-9]{8}", code):
-                try:
-                    open_site(EVENING_PHONES[0], nonce, "")  # brings the list of designers up to date
-                except LedgerUnavailable:
-                    pass
-                who = next((phone[1:] for phone in designer_phones(*(site_snapshot or ((), ()))) if matches(phone)), "")
-                allowed = bool(who)
+            who = next((phone[1:] for phone in designers if matches(phone)), "")
+            allowed = bool(who)
             if not allowed:
                 self.site_page(board.login_page(nonce, wrong=True), nonce, 403)
                 return
@@ -1028,19 +1037,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        try:
-            names = open_site(EVENING_PHONES[0], nonce, "").staff
-        except LedgerUnavailable:
-            names = {}
         self.site_page(board.names_page(nonce, board.short_code(secret), [
-            (phone, names.get(phone, "0" + phone[4:])) for phone in EVENING_PHONES]), nonce)
+            (phone, names.get(phone, "0" + phone[4:])) for phone in (*EVENING_PHONES, *designers)]), nonce)
 
     def site_get(self):
         nonce, url = secrets.token_urlsafe(16), urlsplit(self.path)
         phone, csrf = self.site_session()
         short = re.fullmatch(r"/site/([A-Za-z0-9]{8})/?", url.path)
         if short and short[1] != "customer":
-            if phone is None:
+            secret = os.environ.get("WEBHOOK_SECRET", "")
+            # The managers' link also lets a browser that chose the designer's name choose again.
+            if phone is None or phone not in ALLOWED_SENDERS and hmac.compare_digest(
+                    short[1].lower().encode(), board.short_code(secret).encode()):
                 self.site_enter(short[1])
                 return
             self.send_response(303)  # already signed in on this browser

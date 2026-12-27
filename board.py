@@ -86,6 +86,8 @@ fieldset{border:0;padding:0;margin:0 0 12px}legend{font-size:14px;color:var(--so
 .box{margin:0 0 12px}
 .box h2{margin-top:0}
 .facts{color:var(--soft);font-size:14px;display:flex;flex-wrap:wrap;gap:2px 14px}
+.good{color:var(--good);font-weight:600}
+.card details{margin:8px 0 0}.card summary{padding:6px 0}
 .late{color:var(--late);font-weight:600}.soon{color:var(--soon);font-weight:600}
 dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}
 dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
@@ -264,11 +266,31 @@ class Site:
             return f'<span class="soon">التسليم {"اليوم" if job.due == self.today else "غدًا"}</span>'
         return f"<span>التسليم {day_text(job.due)}</span>"
 
+    def payment(self, job):
+        """Whether the customer paid, and when the rest is expected."""
+        due = self.view["dues"].get(job.key, 0)
+        if not due:
+            return ['<span class="good">مدفوع كاملًا</span>']
+        paid, promise = job.amount - due, self.view["promises"].get(self.normalize(job.name))
+        when = ('<span class="soon">موعد الدفع غير محدد</span>' if not promise else
+                f'<span class="late">تأخر الدفع، كان موعده {day_text(promise.due)}</span>' if promise.due < self.today else
+                f"<span>يدفع في {day_text(promise.due)}</span>")
+        return [f"<span>دفع {paid:,} ₪، الباقي {due:,} ₪</span>" if paid else f"<span>لم يدفع، الباقي {due:,} ₪</span>", when]
+
+    def transfer(self, job, back=False):
+        """One button for each other person who can take the order."""
+        number, now = order_number(job), self.normalize(self.who(job))
+        buttons = "".join(
+            f'<button class="plain" name="handler" value="{escape(name)}" data-confirm="تحويل طلب {number} إلى {escape(name)}؟">{escape(name)}</button>'
+            for name in dict.fromkeys(self.staff.values()) if self.normalize(name) != now)
+        return self.form(f"/site/order/{number}", ('<input type="hidden" name="back" value="1">' if back else "")
+                         + f'<div class="row">{buttons}</div>') if buttons else ""
+
     def card(self, job):
-        number, due = order_number(job), self.view["dues"].get(job.key, 0)
+        number = order_number(job)
         inner = (f"<b>{escape(f'{number} — ' if number else '')}{escape(job.name)}</b><p>{escape(order_work(job))}</p>"
                  f'<div class="facts"><span>عند {escape(self.who(job))}</span>{self.due(job)}'
-                 + (f"<span>الباقي {due:,} ₪</span>" if due and self.money(job) else "") + "</div>")
+                 + "</div>" + (f'<div class="facts">{"".join(self.payment(job))}</div>' if number and self.money(job) else ""))
         if not number:
             return f'<div class="card">{inner}</div>'
         path, stage = f"/site/order/{number}", self.view["statuses"][job.key]
@@ -279,7 +301,9 @@ class Site:
             actions = self.form(path, '<input type="hidden" name="back" value="1">'
                                 f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(stage, step)}؟{" " + self.warning(job) if step == "جاهز" else ""}">'
                                 f"{self.button(stage, step)}</button>") + f'<a class="act" href="{path}">فتح</a>'
-        return f'<div class="card"><a class="open" href="{path}">{inner}</a><div class="go">{actions}</div></div>'
+        give = self.transfer(job, back=True)
+        return (f'<div class="card"><a class="open" href="{path}">{inner}</a><div class="go">{actions}</div>'
+                + (f"<details><summary>تحويل إلى شخص آخر</summary>{give}</details>" if give else "") + "</div>")
 
     def following(self, job):
         """The stages that can come next; a sign needs preparation, other work goes to print first."""
@@ -324,9 +348,7 @@ class Site:
                  ("التسليم", self.due(job).replace("التسليم ", "") or day_text(job.due) or "—")]
         if money:
             facts += [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
-            promise = self.view["promises"].get(self.normalize(job.name))
-            if promise and due:
-                facts.append(("موعد الدفع", day_text(promise.due)))
+            facts.append(("الدفع", "<br>".join(self.payment(job))))
         parts = [f"<h1>طلب {number} — {escape(job.name)}</h1>"]
         parts.append("<p>هذا الطلب ملغي.</p>" if stage == CANCELLED else f'<ul class="steps">{steps}</ul>')
         if not opened and stage != CANCELLED:
@@ -342,11 +364,17 @@ class Site:
             parts.append('<div class="box"><h2>دفع الزبون</h2>' + self.form(path, (
                 f'<div class="row"><label>المبلغ بالشيكل<input name="pay" inputmode="numeric" required value="{due}"></label>'
                 '<label>طريقة الدفع<select name="method"><option>كاش</option><option>تحويل</option></select></label>'
-                "<button>تسجيل الدفعة</button></div>")) + "</div>")
+                "<button>تسجيل الدفعة</button></div>")) + "<br>" + self.form(path, (
+                '<div class="row"><label>لم يدفع بعد؟ متى سيدفع<input type="date" name="promise" required></label>'
+                '<button class="plain">حفظ موعد الدفع</button></div>')) + "</div>")
+        give = self.transfer(job) if opened else ""
+        if give:
+            parts.append(f'<div class="box"><h2>الطلب عند {escape(self.who(job))}. تحويله إلى</h2>{give}'
+                         '<p class="empty">من يستلمه تصله رسالة واتساب، ويتابعه حتى الدفع.</p></div>')
         if opened:
             parts.append('<div class="box"><h2>إضافة تفاصيل</h2>' + self.form(path, (
                 '<label>المقاس، النوع، أو أي ملاحظة<textarea name="note" rows="2" maxlength="500" required></textarea></label>'
-                '<button class="plain">حفظ</button>')) + "</div>" + self.changes(job, path, stage, due))
+                '<button class="plain">حفظ</button>')) + "</div>" + self.changes(job, path, stage))
         notes = self.notes(job)
         if notes:
             parts.append('<div class="box"><h2>تفاصيل وملاحظات</h2><ul class="log">'
@@ -360,26 +388,21 @@ class Site:
         return ("تم التركيب" if stage == "تركيب" else "استلمه الزبون") if name == DELIVERED else (
             f"{FINISHED[stage]}، {BUTTONS[name]}" if stage in FINISHED else BUTTONS[name])
 
-    def changes(self, job, path, stage, due):
+    def changes(self, job, path, stage):
         """The less common changes, folded away."""
         def one(label, field, button):
             return self.form(path, f'<div class="row"><label>{label}{field}</label><button class="plain">{button}</button></div>')
 
-        names = "".join(f"<option>{escape(name)}</option>" for name in dict.fromkeys(self.staff.values()))
         parts = []
         if stage != DELIVERED:
             parts.append(one("موعد التسليم", f'<input type="date" name="due" required value="{escape(job.due)}">', "حفظ الموعد"))
-        if due and self.money(job):
-            parts.append(one("متى سيدفع الزبون", '<input type="date" name="promise" required>', "حفظ الموعد"))
-        if names:
-            parts.append(one("تحويل المتابعة إلى", f'<select name="handler">{names}</select>', "تحويل"))
         if self.manager:
             options = "".join(f"<option>{escape(name)}</option>" for name in STAGES if name != stage)
             parts.append(one("تصحيح المرحلة", f'<select name="stage" data-ready="{self.warning(job)}">{options}</select>', "تغيير"))
             parts.append(self.form(path, '<button class="danger" name="cancel" value="1" data-confirm='
                                    '"إلغاء الطلب نهائي، ويُخصم الباقي من حساب الزبون. هل تريد إلغاءه؟">إلغاء الطلب</button>'))
-        return "<details><summary>تغيير الموعد أو المسؤول أو المرحلة</summary>" + "".join(
-            f'<div class="box">{part}</div>' for part in parts) + "</details>"
+        return "<details><summary>تغيير موعد التسليم أو المرحلة</summary>" + "".join(
+            f'<div class="box">{part}</div>' for part in parts) + "</details>" if parts else ""
 
     def notes(self, job):
         about = re.compile(rf"طلب رقم {order_number(job)}(?!\d)\s*:?\s*")
