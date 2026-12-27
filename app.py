@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import unicodedata
 from collections import OrderedDict
@@ -11,13 +12,14 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
+import board
 from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
-                    order_label, order_number, parse_amount, parse_command, parse_new_customer, project)
+                    order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project)
 from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command,
                     notices, order_reply, pending, responsible, staff_phones)
@@ -35,6 +37,9 @@ REPORT_HOURS = range(8, 14)
 EVENING_PHONES = REPORT_PHONES + (PRODUCTION_PHONE,)
 EVENING_HOURS = range(18, 22)
 PAGE_REQUESTS = {"صفحة الطلبات", "رابط الطلبات", "صفحة الطلبات الجارية"}
+SITE_REQUESTS = {"الموقع", "موقع", "رابط الموقع", "موقع الطلبات", "האתר", "אתר"}
+site_results = OrderedDict()  # what the last site changes said, shown once on the next page
+site_snapshot = None  # the last ledger read, shown while a WhatsApp message is being answered
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
 MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو",
@@ -63,9 +68,9 @@ LEDGER_HELP = (
     "للتسجيل، استخدم إحدى الصيغ:\n"
     "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567\n"
     "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
-    "طلب 5 تصميم / تنفيذ / جاهز / تم التسليم / ملغي\n"
+    "طلب 5 تصميم / طباعة / تحضير / تركيب / جاهز / تم التسليم / ملغي\n"
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
-    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nصفحة الطلبات\n\n"
+    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nصفحة الطلبات\nالموقع\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
     "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
@@ -253,7 +258,7 @@ def job_status_reply(text, query, parts, view, ledger, event_key, sender):
     if normalize_name(parts[0]) == "حالة شغل" and len(parts) in {3, 4}:
         name, status, detail = normalize_name(parts[1]), normalize_name(parts[2]), (parts[3:] or [""])[0]
         if status not in STATUS_WORDS:
-            return "اكتب إحدى الحالات: تصميم، تنفيذ، جاهز، تم التسليم، ملغي"
+            return "اكتب إحدى الحالات: تصميم، طباعة، تحضير، تركيب، جاهز، تم التسليم، ملغي"
     else:
         update = JOB_STATUS_UPDATE.fullmatch(query)
         if not update or text.strip().endswith(("؟", "?")):
@@ -475,17 +480,20 @@ def designer_answer(message, event_key, sender):
     if message.get("type") != "text" or not isinstance(text, str) or len(text) > 1000 or not spreadsheet_id:
         return None
     query = normalize_name(text)
+    asking_site = query in SITE_REQUESTS
     done = DESIGN_DONE.fullmatch(query) and not text.strip().endswith(("؟", "?"))
     creating = DESIGNER_CREATES.fullmatch(query)
     order = (not text.strip().endswith(("؟", "?"))
              and any(pattern.fullmatch(query) for pattern in DESIGNER_ORDER))
-    if not done and not creating and not order and not DESIGNER_QUESTION.fullmatch(query):
+    if not asking_site and not done and not creating and not order and not DESIGNER_QUESTION.fullmatch(query):
         return None  # other people's messages do not touch the sheet
     ledger = sheet_ledger(spreadsheet_id)
     view = project(ledger.read(), normalize_name)
     if sender not in {view["phones"].get(normalize_name(name)) for name in designer_names(ledger.workers(), normalize_name)}:
         return None
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    if asking_site:
+        return site_link(sender)
     if creating:
         return designer_create(text, ledger, view, event_key, sender, today)
     if done:
@@ -495,7 +503,7 @@ def designer_answer(message, event_key, sender):
     return designer_reply(query, view, normalize_name)
 
 
-def send_notices(event_key, api_key, account_id):
+def send_notices(event_key, api_key, account_id, ask=True):
     """Tell the designer or the customer about what this message saved; return lines for the sender."""
     spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
     if not spreadsheet_id:
@@ -523,7 +531,7 @@ def send_notices(event_key, api_key, account_id):
         if sent is False:
             raise URLError("notice not accepted")
         lines.append(f"أُرسلت رسالة إلى {who}." if sent else f"تعذّر إرسال رسالة إلى {who}. راجع رقمه.")
-    return lines + follow_up(saved, view, today, normalize_name)
+    return lines + (follow_up(saved, view, today, normalize_name) if ask else [])
 
 
 def report_text(ledger, view):
@@ -543,7 +551,168 @@ def evening_text(ledger, entries, view):
     designers = designer_names(ledger.workers(), normalize_name)
     staff = staff_phones(view, designers, normalize_name)
     return evening_report(entries, view, today,
-                          lambda job: responsible(job, view, staff, designers, normalize_name)[1])[:4000]
+                          lambda job: responsible(job, view, staff, designers, normalize_name)[1],
+                          lambda source: person_name(source, staff))[:4000]
+
+
+def person_name(source, staff):
+    """The registered name of whoever recorded a row; the number when it has no name."""
+    if not re.fullmatch(r"\+9725[0-9]{8}", source):
+        return ""
+    return next((name for name, phone in staff.items() if phone == source), "0" + source[4:])
+
+
+def site_link(phone):
+    """A personal link that signs this number in. It is never stored with the conversation."""
+    base = os.environ.get("RENDER_EXTERNAL_URL", "https://dfoshshalom.onrender.com")
+    token = board.sign(os.environ["WEBHOOK_SECRET"], "login", phone, board.LOGIN_SECONDS)
+    return (f"موقع متابعة الطلبات:\n{base}/site#{token}\n"
+            "الرابط لك وحدك، وصالح 15 دقيقة، فلا ترسله لأحد. بعد الدخول يبقى هاتفك متصلًا 90 يومًا.")
+
+
+def open_site(phone, nonce, csrf, flash=None, locked=False):
+    """The pages as this person may see them, or None when the number has no access."""
+    global site_snapshot
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    # An answer from Claude can hold the lock for many seconds; a page then shows the previous read.
+    if locked or message_lock.acquire(timeout=3 if site_snapshot else -1):
+        try:
+            site_snapshot = ledger.read(), ledger.workers()
+        finally:
+            if not locked:
+                message_lock.release()
+    entries, workers = site_snapshot
+    view = project(entries, normalize_name)
+    designers = designer_names(workers, normalize_name)
+    staff = staff_phones(view, designers, normalize_name)
+    manager = phone in ALLOWED_SENDERS
+    if not manager and phone not in {view["phones"].get(normalize_name(name)) for name in designers}:
+        return None
+    names = {}
+    for name, number in staff.items():
+        names.setdefault(number, name)  # one name for each person; the others are nicknames
+
+    def holder(job):
+        return responsible(job, view, staff, designers, normalize_name)
+
+    return board.Site(entries, view, manager, lambda job: holder(job)[0] == phone, lambda job: holder(job)[1],
+                      lambda source: person_name(source, staff), names, datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat(),
+                      csrf, normalize_name, nonce, flash)
+
+
+def site_order_change(site, job, form, event_key, phone):
+    """Save one change to an order through the same path as a WhatsApp message; return the reply."""
+    ledger, number = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]), order_number(job)
+    if form.get("note"):
+        if event_key not in site.view["results"]:
+            ledger.append(Entry(event_key, site.today, "note", job.name, 0,
+                                f"طلب رقم {number}: {' '.join(form['note'].split())[:500]}", "", phone))
+        return "حُفظت التفاصيل."
+    if form.get("stage") in board.STAGES:
+        command = form["stage"]
+    elif form.get("cancel") and site.manager:
+        command = "ملغي"
+    elif form.get("pay") and site.money(job):
+        command = f"دفع {parse_amount(re.sub(r'[,٬ ]', '', form['pay']))} {'تحويل' if form.get('method') == 'تحويل' else 'كاش'}"
+    elif re.fullmatch(r"\d{4}-\d\d-\d\d", form.get("due", "")):
+        command = f"تسليم {form['due']}"
+    elif re.fullmatch(r"\d{4}-\d\d-\d\d", form.get("promise", "")) and site.money(job):
+        command = f"موعد {form['promise']}"
+    elif form.get("handler") in site.staff.values():
+        command = f"متابعة {form['handler']}"
+    else:
+        raise ValueError("لم يُحدَّد أي تغيير.")
+    answer = order_reply if site.manager else designer_order
+    reply = answer(normalize_name(f"طلب {number} {command}"), ledger, site.view, event_key, phone, site.today, normalize_name)
+    if form.get("stage") and event_key in project(ledger.read(), normalize_name)["results"]:
+        return f"الطلب {number}، المرحلة الآن: {form['stage']}."
+    return reply
+
+
+def site_new_customer(site, form, event_key, phone):
+    name, number = " ".join(form.get("name", "").replace("|", "/").split()), parse_phone(form.get("phone", ""))
+    if form.get("phone") and not number:
+        raise ValueError("اكتب رقم الهاتف هكذا: 0501234567")
+    if not 2 <= len(name) <= 120:
+        raise ValueError("اكتب اسم الزبون الكامل.")
+    if event_key not in site.view["results"]:
+        existing = site.view["balances"].get(normalize_name(name))
+        close = name_matches(normalize_name(name), [item[0] for item in site.view["balances"].values()])
+        if existing or close:
+            raise ValueError(f"{existing[0]} مسجّل مسبقًا." if existing else
+                             f"يوجد اسم قريب مسجّل: {close[0]}. اكتب الاسم الكامل للتمييز بينهما.")
+        ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+        if normalize_name(name) in {normalize_name(worker) for worker, _ in ledger.workers()}:
+            raise ValueError("هذا اسم عامل في المطبعة. اكتب اسم الزبون.")
+        rows = [Entry(event_key, site.today, "customer", name, 0, "", "", phone)]
+        if number:
+            rows.append(Entry(event_key + "+phone", site.today, "phone", name, 0, number, "", phone))
+        ledger.append(*rows)
+    return f"أُضيف الزبون {name}."
+
+
+def site_chat(site, form, event_key, phone):
+    """Answer free text exactly as WhatsApp would. Returns (reply, whether the chat already shows it)."""
+    message = {"type": "text", "text": form.get("text", "")[:4000]}
+    if not message["text"]:
+        raise ValueError("اكتب رسالة أولًا.")
+    if normalize_name(message["text"]) in SITE_REQUESTS:
+        return "أنت في الموقع الآن.", False
+    if not site.manager:
+        return designer_answer(message, event_key, phone) or "لم أفهم. اكتب مثلًا: طلب 5 جاهز", False
+    reply = quick_reply(message, event_key, phone) or assistant_reply(message, event_key, phone)
+    if reply is None:
+        reply, balances = ledger_reply(message, event_key, phone)
+        reply = reply or debt_answer(message, balances)
+    if reply is None:
+        raise ValueError("الرد غير متاح الآن. أعد الإرسال بعد دقيقة.")
+    return reply, any(row[0] == event_key for row in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).chats())
+
+
+def site_new_order(site, form, event_key, phone):
+    if form.get("kind") not in board.KINDS:
+        raise ValueError("اختر نوع العمل.")
+    fields = {name: " ".join(form.get(name, "").replace("|", "/").split()) for name in ("name", "work", "price", "deposit", "due", "phone")}
+    if fields["phone"] and not parse_phone(fields["phone"]):
+        raise ValueError("اكتب رقم الهاتف هكذا: 0501234567")
+    if form["kind"] != board.KINDS[-1]:
+        fields["work"] = f"{form['kind']}: {fields['work']}"
+    text = " | ".join(filter(None, ("طلب جديد", fields["name"], fields["work"], fields["price"],
+                                    fields["deposit"] and f"عربون {fields['deposit']}", fields["due"], fields["phone"])))
+    if site.manager:
+        return ledger_reply({"type": "text", "text": text}, event_key, phone)[0]
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    return designer_create(text, ledger, site.view, event_key, phone, site.today)
+
+
+def site_change(phone, csrf, page, number, form):
+    """Apply one submitted form. Returns (saved, text, order number, site) for the next page."""
+    # Sending the same form twice gives the same key, so nothing is recorded twice.
+    event_key = "site-" + hashlib.sha256(json.dumps([phone, page, number, sorted(form.items())]).encode()).hexdigest()
+    with message_lock:
+        site = open_site(phone, "", csrf, locked=True)
+        job = site.order(number) if site and number else None
+        if site is None or number and job is None:
+            return False, "هذا الطلب ليس عندك الآن.", None, site
+        shown = False
+        try:
+            if page == "chat":
+                reply, shown = site_chat(site, form, event_key, phone)
+            elif page == "customer":
+                reply = site_new_customer(site, form, event_key, phone)
+            else:
+                reply = (site_order_change if job else site_new_order)(site, *([job] if job else []), form, event_key, phone)
+        except ValueError as error:
+            return False, str(error), number, site
+        saved = next((entry for entry in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).read() if entry.key == event_key), None)
+        if saved is None and page != "chat":
+            return False, reply, number, site
+        try:
+            lines = send_notices(event_key, os.environ["MESSENGER_AGENT_API_KEY"],
+                                 os.environ["PRINT_WHATSAPP_ACCOUNT_ID"], ask=page == "chat")
+        except (LedgerUnavailable, URLError, OSError):
+            lines = ["حُفظ التغيير، لكن تعذّر إرسال رسالة واتساب عنه. أبلغ المسؤول بنفسك."]
+        return True, "\n".join([*([] if shown else [reply]), *lines]), number or (order_number(saved) if saved else None), site
 
 
 def refresh_orders_page():
@@ -769,9 +938,127 @@ def send_reply(api_key, account_id, chat_id, message_id, text):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if urlsplit(self.path).path.split("/")[1:2] == ["site"]:
+            self.site_get()
+            return
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"Alsalam Webhook Online")
+
+    def site_page(self, html, nonce, status=200):
+        body = html.encode()
+        self.send_response(status)
+        for name, value in (
+            ("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "same-origin"), ("X-Robots-Tag", "noindex"),
+            ("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
+                                        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+        ):
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def site_session(self):
+        """(phone, form token) from a valid cookie, or (None, "")."""
+        secret = os.environ.get("WEBHOOK_SECRET")
+        match = re.search(r"(?:^|;\s*)staff=([^;\s]+)", self.headers.get("Cookie", ""))
+        phone = board.signed_phone(secret, "session", match[1]) if secret and match else None
+        return phone, board.digest(secret, "form:" + match[1]) if phone else ""
+
+    def site_get(self):
+        nonce, url = secrets.token_urlsafe(16), urlsplit(self.path)
+        phone, csrf = self.site_session()
+        if phone is None:
+            self.site_page(board.login_page(nonce), nonce)
+            return
+        query = {name: values[0] for name, values in parse_qs(url.query).items()}
+        shown = site_results.pop(query.get("m"), None)
+        flash = shown[1:] if shown and shown[0] == phone else None
+        try:
+            site = open_site(phone, nonce, csrf, flash)
+        except LedgerUnavailable:
+            self.site_page(board.page("مطبعة السلام", "<h1>السجل غير متاح الآن</h1><p>حدّث الصفحة بعد دقيقة.</p>", nonce), nonce, 503)
+            return
+        if site is None:
+            self.site_page(board.login_page(nonce), nonce)
+            return
+        number = re.fullmatch(r"/site/order/([0-9]{1,6})", url.path)
+        job = site.order(int(number[1])) if number else None
+        if job:
+            html = site.order_page(job)
+        elif url.path == "/site/new":
+            html = site.new_page()
+        elif url.path == "/site/customer":
+            html = site.customer_page()
+        elif url.path == "/site/chat":
+            rows, busy = [], False
+            if site.manager and message_lock.acquire(timeout=3):
+                try:
+                    rows = [(row[3], row[4]) for row in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).chats()
+                            if row[2] == phone and not row[0].startswith(("daily-", "tasks-", "evening-"))][-15:]
+                except LedgerUnavailable:
+                    busy = True
+                finally:
+                    message_lock.release()
+            elif site.manager:
+                busy = True
+            html = site.chat_page(rows, busy)
+        elif url.path == "/site/today" and site.manager:
+            html = site.today_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,3}", query.get("d", "")) else 0)
+        else:
+            html = site.board()
+        self.site_page(html, nonce)
+
+    def site_post(self):
+        size = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,5}", size) or int(size) > 20000:
+            self.send_error(400)
+            return
+        body, secret = self.rfile.read(int(size)).decode("utf-8", "replace"), os.environ.get("WEBHOOK_SECRET")
+        if self.path == "/site/login":
+            phone = board.signed_phone(secret, "login", body) if secret else None
+            if phone is None:
+                self.send_error(403)
+                return
+            self.send_response(204)
+            self.send_header("Set-Cookie", f"staff={board.sign(secret, 'session', phone, board.SESSION_SECONDS)}; Path=/site; "
+                                           f"Max-Age={board.SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax")
+            self.end_headers()
+            return
+        phone, csrf = self.site_session()
+        form = {name: values[0].strip() for name, values in parse_qs(body).items()}
+        if phone is None or not hmac.compare_digest(form.pop("csrf", "").encode(), csrf.encode()):
+            self.send_error(403)
+            return
+        number = re.fullmatch(r"/site/order/([0-9]{1,6})", self.path)
+        page = self.path.removeprefix("/site/")
+        back = form.pop("back", None)
+        if not number and page not in {"new", "customer", "chat"}:
+            self.send_error(404)
+            return
+        try:
+            saved, text, order, site = site_change(
+                phone, csrf, page, int(number[1]) if number else None, form)
+        except LedgerUnavailable:
+            saved, text, order, site = False, "السجل غير متاح الآن. تحقق إن كان التغيير قد حُفظ قبل أن تعيده.", None, None
+        if not saved and page in {"new", "customer"} and site:
+            # Keep what was typed, next to the reason.
+            site.nonce, site.flash = secrets.token_urlsafe(16), (False, text)
+            self.site_page((site.new_page if page == "new" else site.customer_page)(form), site.nonce)
+            return
+        shown = secrets.token_hex(8)
+        if text:
+            site_results[shown] = phone, saved, text
+        while len(site_results) > 50:
+            site_results.popitem(last=False)
+        self.send_response(303)
+        where = "/site/chat" if page == "chat" else f"/site/order/{order}" if order and not back else "/site"
+        self.send_header("Location", f"{where}?m={shown}" + ("#end" if page == "chat" else ""))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        with message_lock:
+            refresh_orders_page()
 
     def daily(self):
         """Public on purpose: it can only send the fixed recipients their report, once a day."""
@@ -793,6 +1080,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/daily":
             self.daily()
+            return
+        if self.path.startswith("/site/"):
+            self.site_post()
             return
         if self.path != "/webhook":
             self.send_error(404)
@@ -891,7 +1181,9 @@ class Handler(BaseHTTPRequestHandler):
         message_id = message["id"]
         balances = None
         try:
-            reply = (quick_reply(message, event_key, sender)
+            reply = (site_link(sender) if message.get("type") == "text" and isinstance(message.get("text"), str)
+                     and normalize_name(message["text"]) in SITE_REQUESTS else None)
+            reply = (reply or quick_reply(message, event_key, sender)
                      or assistant_reply(message, event_key, sender))
             if reply is None:
                 reply, balances = ledger_reply(message, event_key, sender)

@@ -1,0 +1,389 @@
+"""The staff website: open orders by stage, one page per order, and who recorded what.
+
+Only builds pages and signs logins. Reading, saving and sending stay in app.py, through the same
+functions that answer WhatsApp messages, so both always agree.
+"""
+
+import hashlib
+import hmac
+import re
+import secrets
+import time
+from datetime import date, timedelta
+from html import escape
+
+from ledger import CANCELLED, DELIVERED, describe, is_open, order_number, order_work
+
+LOGIN_SECONDS = 15 * 60
+SESSION_SECONDS = 90 * 24 * 3600
+STAGES = ("تصميم", "تنفيذ", "طباعة", "تحضير", "جاهز", "تركيب", DELIVERED)
+NEXT = {
+    "تصميم": ("طباعة", "تحضير"),
+    "تنفيذ": ("طباعة", "تحضير", "تركيب"),
+    "طباعة": ("تحضير", "تركيب", "جاهز"),
+    "تحضير": ("تركيب", "طباعة", "جاهز"),
+    "جاهز": (DELIVERED, "تركيب"),
+    "تركيب": (DELIVERED,),
+}
+BUTTONS = {"طباعة": "إلى الطباعة", "تحضير": "إلى التحضير", "تركيب": "إلى التركيب", "جاهز": "جاهز للاستلام"}
+FINISHED = {"تصميم": "انتهى التصميم", "طباعة": "انتهت الطباعة", "تحضير": "انتهى التحضير"}
+TITLES = {"تنفيذ": "عند العمال، قبل الطباعة أو التحضير", "جاهز": "جاهز للاستلام", DELIVERED: "بانتظار الدفع"}
+KINDS = ("قارمة", "طباعة ورقية", "يافطة", "ملصقات", "ملابس", "شغل آخر")
+PICKED_UP = ("طباعة ورقية", "ملصقات", "ملابس")  # usually collected at the shop, not installed
+COLORS = {"تصميم": "#6a3fa0", "تنفيذ": "#1c4587", "طباعة": "#1c4587", "تحضير": "#8a5300", "جاهز": "#17694a", "تركيب": "#0b6472",
+          DELIVERED: "#b3261e"}
+READY_WARNING = "ستصل رسالة واتساب إلى الزبون بأن طلبه جاهز. هل تريد المتابعة؟"
+STYLE = """
+:root{--ink:#17233a;--soft:#5b6880;--line:#dde3ec;--paper:#fff;--ground:#f3f5f9;--brand:#1c4587;--late:#b3261e;--soon:#8a5300;--good:#17694a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ground);color:var(--ink);font:16px/1.6 "Segoe UI",Tahoma,Arial,sans-serif}
+header{background:var(--brand);color:#fff}
+header div,main{max-width:1000px;margin:auto;padding:12px 16px}
+header div{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:center}
+header b{font-size:18px;margin-inline-end:auto}
+header a{color:#fff;padding:8px 0;text-decoration:none;border-bottom:2px solid transparent}
+header a[aria-current]{border-color:#fff}
+@media(max-width:560px){header div{gap:0;padding-bottom:0}header b{flex:1 0 100%;font-size:16px}header a{flex:1 1 auto;text-align:center;font-size:14px;padding:10px 2px}}
+h1{font-size:22px;line-height:1.35;margin:12px 0}
+h2{font-size:17px;margin:24px 0 8px}
+h2 span{color:var(--soft);font-weight:400}
+a{color:var(--brand)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
+.card,.box{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.card{display:block;color:inherit;text-decoration:none}
+.card{display:flex;flex-direction:column}
+.card a.open{color:inherit;text-decoration:none;flex:1}
+.card b{font-size:17px}
+.card .go{display:flex;gap:8px;margin-top:12px}
+.card .go form{flex:1}.card .go button{width:100%}
+.act{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:8px 16px;border:1px solid var(--brand);border-radius:6px;font-weight:600;text-decoration:none;background:#fff}
+.act.full{flex:1;background:var(--brand);color:#fff}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:8px;margin:0 0 6px}
+.tiles a{color:#fff;border-radius:8px;padding:8px 10px;text-decoration:none;line-height:1.35}
+.tiles strong{display:block;font-size:26px;line-height:1.2}
+.big button{flex:1 1 150px;min-height:58px;font-size:17px}
+fieldset{border:0;padding:0;margin:0 0 12px}legend{font-size:14px;color:var(--soft);padding:0;margin-bottom:4px}
+.kinds{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.kinds label{margin:0;position:relative}
+.kinds input{position:absolute;opacity:0;inset:0;height:100%;margin:0;cursor:pointer}
+.kinds span{display:flex;align-items:center;justify-content:center;min-height:50px;border:1px solid #9aa6b8;border-radius:6px;background:#fff;color:var(--ink);font-size:16px;font-weight:600}
+.kinds input:checked+span{background:var(--brand);border-color:var(--brand);color:#fff}
+.kinds input:focus-visible+span{outline:3px solid #7aa7f0;outline-offset:2px}
+.chat{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
+.chat p{margin:0;padding:8px 12px;border-radius:8px;max-width:85%;white-space:pre-line;overflow-wrap:anywhere}
+.chat .me{align-self:flex-start;background:#dcebe3}.chat .shop{align-self:flex-end;background:var(--paper);border:1px solid var(--line)}
+.card b{display:block}
+.card p{margin:2px 0 8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.box{margin:0 0 12px}
+.box h2{margin-top:0}
+.facts{color:var(--soft);font-size:14px;display:flex;flex-wrap:wrap;gap:2px 14px}
+.late{color:var(--late);font-weight:600}.soon{color:var(--soon);font-weight:600}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}
+dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
+.steps{display:flex;flex-wrap:wrap;gap:6px;list-style:none;padding:0;margin:0 0 14px;font-size:14px}
+.steps li{border:1px solid var(--line);border-radius:6px;padding:2px 10px;color:var(--soft);background:var(--paper)}
+.steps .past{color:var(--good);border-color:var(--good)}
+.steps .now{background:var(--brand);border-color:var(--brand);color:#fff}
+form{margin:0}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
+label{display:block;font-size:14px;color:var(--soft);margin-bottom:10px}
+.row label{margin:0;flex:1 1 130px}
+input,select,textarea{display:block;width:100%;min-height:46px;margin-top:2px;padding:9px 10px;font:inherit;color:var(--ink);background:#fff;border:1px solid #9aa6b8;border-radius:6px}
+button{min-height:46px;padding:8px 18px;font:inherit;font-weight:600;color:#fff;background:var(--brand);border:1px solid var(--brand);border-radius:6px;cursor:pointer}
+button.plain{background:#fff;color:var(--brand)}
+button.danger{background:#fff;color:var(--late);border-color:var(--late)}
+button:disabled{opacity:.55}
+:focus-visible{outline:3px solid #7aa7f0;outline-offset:2px}
+details{margin-bottom:12px}
+summary{cursor:pointer;padding:10px 0;color:var(--brand)}
+.flash{border-radius:8px;padding:10px 14px;margin:12px 0;white-space:pre-line;background:#e5f3ec;border:1px solid var(--good)}
+.flash.bad{background:#fdeceb;border-color:var(--late)}
+.log{margin:0;padding-inline-start:20px}.log li{margin-bottom:6px;overflow-wrap:anywhere}
+.empty{color:var(--soft)}
+"""
+SCRIPT = """
+document.addEventListener('submit',function(e){
+  var b=e.submitter,m=(b&&b.dataset.confirm)||'',s=e.target.querySelector('select[name=stage]');
+  if(s&&s.value==='جاهز')m=s.dataset.ready;
+  if(m&&!confirm(m)){e.preventDefault();return}
+  if(b&&b.dataset.wait)b.textContent=b.dataset.wait;
+  setTimeout(function(){document.querySelectorAll('button').forEach(function(x){x.disabled=true})},0);
+});
+window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
+"""
+LOGIN_SCRIPT = """
+var t=location.hash.slice(1),p=document.getElementById('state');
+if(t){history.replaceState(null,'',location.pathname);p.textContent='جارٍ الدخول…';
+fetch('/site/login',{method:'POST',body:t}).then(function(r){
+  if(r.ok)location.replace('/site');else p.textContent='انتهت صلاحية الرابط. اكتب «الموقع» على واتساب لرقم المطبعة ليصلك رابط جديد.';
+}).catch(function(){p.textContent='تعذّر الاتصال. افتح الرابط من واتساب مرة أخرى.'})}
+"""
+
+
+def sign(secret, kind, phone, seconds):
+    """A signed "kind.phone.expiry": the link sent on WhatsApp, or the cookie it is exchanged for."""
+    body = f"{kind}.{phone[1:]}.{int(time.time()) + seconds}"
+    return f"{body}.{digest(secret, body)}"
+
+
+def digest(secret, body):
+    return hmac.new(secret.encode(), b"staff-site:" + body.encode(), hashlib.sha256).hexdigest()
+
+
+def signed_phone(secret, kind, token):
+    """The phone a valid, unexpired token was made for, or None."""
+    match = re.fullmatch(r"((login|session)\.(9725[0-9]{8})\.([0-9]{1,12}))\.([0-9a-f]{64})", token)
+    if not match or match[2] != kind or not hmac.compare_digest(match[5], digest(secret, match[1])):
+        return None
+    return "+" + match[3] if int(match[4]) >= time.time() else None
+
+
+def day_text(day):
+    return f"{day[8:]}/{day[5:7]}/{day[:4]}" if re.fullmatch(r"\d{4}-\d\d-\d\d", day) else day
+
+
+def page(title, body, nonce, nav="", flash=None, script=SCRIPT):
+    notice = f'<p class="flash{"" if flash[0] else " bad"}" role="status">{escape(flash[1])}</p>' if flash else ""
+    return (f'<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)}</title>'
+            f"<style>{STYLE}</style></head><body><header><div><b>مطبعة السلام</b>{nav}</div></header>"
+            f'<main>{notice}{body}</main><script nonce="{nonce}">{script}</script></body></html>')
+
+
+def login_page(nonce):
+    return page("مطبعة السلام", '<h1>دخول العاملين</h1><p id="state">للدخول، اكتب «الموقع» على واتساب لرقم المطبعة، '
+                "ثم افتح الرابط الذي يصلك.</p>", nonce, script=LOGIN_SCRIPT)
+
+
+class Site:
+    """Pages for one signed-in person. A designer sees only the orders they hold, and no money during design."""
+
+    def __init__(self, entries, view, manager, holds, who, person, staff, today, csrf, normalize, nonce, flash=None):
+        self.entries, self.view, self.manager, self.holds = entries, view, manager, holds
+        self.who, self.person, self.staff, self.today = who, person, staff, today
+        self.csrf, self.normalize, self.nonce, self.flash = csrf, normalize, nonce, flash
+
+    def visible(self, job):
+        return self.manager or is_open(job, self.view) and self.holds(job)
+
+    def order(self, number):
+        return next((job for job in self.view["jobs"] if order_number(job) == number and self.visible(job)), None)
+
+    def money(self, job):
+        return self.manager or self.view["statuses"][job.key] != "تصميم"
+
+    def page(self, title, body, current=""):
+        links = [("/site", "الطلبات"), ("/site/new", "طلب جديد"), ("/site/customer", "زبون جديد"),
+                 ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
+        nav = "".join(f'<a href="{path}"{" aria-current=page" if path == current else ""}>{name}</a>' for path, name in links)
+        return page(title, body, self.nonce, nav, self.flash)
+
+    def form(self, action, inner):
+        return (f'<form method="post" action="{action}"><input type="hidden" name="csrf" value="{self.csrf}">'
+                f'<input type="hidden" name="op" value="{secrets.token_hex(8)}">{inner}</form>')
+
+    def due(self, job):
+        if self.view["statuses"][job.key] == DELIVERED:
+            return ""
+        if not job.due:
+            return "<span>بلا موعد</span>"
+        tomorrow = (date.fromisoformat(self.today) + timedelta(days=1)).isoformat()
+        if job.due < self.today:
+            return f'<span class="late">متأخر منذ {day_text(job.due)}</span>'
+        if job.due <= tomorrow:
+            return f'<span class="soon">التسليم {"اليوم" if job.due == self.today else "غدًا"}</span>'
+        return f"<span>التسليم {day_text(job.due)}</span>"
+
+    def card(self, job):
+        number, due = order_number(job), self.view["dues"].get(job.key, 0)
+        inner = (f"<b>{escape(f'{number} — ' if number else '')}{escape(job.name)}</b><p>{escape(order_work(job))}</p>"
+                 f'<div class="facts"><span>عند {escape(self.who(job))}</span>{self.due(job)}'
+                 + (f"<span>الباقي {due:,} ₪</span>" if due and self.money(job) else "") + "</div>")
+        if not number:
+            return f'<div class="card">{inner}</div>'
+        path, stage = f"/site/order/{number}", self.view["statuses"][job.key]
+        if stage == DELIVERED:
+            actions = f'<a class="act full" href="{path}">دفع الزبون</a>'
+        else:
+            step = self.following(job)[0]
+            actions = self.form(path, '<input type="hidden" name="back" value="1">'
+                                f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(stage, step)}؟{" " + READY_WARNING if step == "جاهز" else ""}">'
+                                f"{self.button(stage, step)}</button>") + f'<a class="act" href="{path}">فتح</a>'
+        return f'<div class="card"><a class="open" href="{path}">{inner}</a><div class="go">{actions}</div></div>'
+
+    def following(self, job):
+        """The stages that can come next; a sign needs preparation, other work goes to print first."""
+        steps = NEXT.get(self.view["statuses"][job.key], STAGES[2:4])
+        if "قارمة" in order_work(job) and steps[0] == "طباعة":
+            steps = ("تحضير", "طباعة", *steps[2:])
+        if self.view["statuses"][job.key] == "طباعة" and order_work(job).startswith(PICKED_UP):
+            steps = ("جاهز", "تركيب", "تحضير")
+        return steps
+
+    def board(self):
+        jobs = [job for job in self.view["jobs"] if is_open(job, self.view) and self.visible(job)]
+        jobs.sort(key=lambda job: (job.due or "9999", order_number(job) or 0))
+        parts, tiles = [], []
+        stages = [*STAGES, *sorted({self.view["statuses"][job.key] for job in jobs} - set(STAGES))]
+        for index, stage in enumerate(stages):
+            chosen = [job for job in jobs if self.view["statuses"][job.key] == stage]
+            if chosen:
+                name = "عند العمال" if stage == "تنفيذ" else TITLES.get(stage, stage)
+                tiles.append(f'<a href="#s{index}" style="background:{COLORS.get(stage, "#5b6880")}">'
+                             f"<strong>{len(chosen)}</strong>{escape(name)}</a>")
+                parts.append(f'<h2 id="s{index}">{escape(TITLES.get(stage, stage))} <span>({len(chosen)})</span></h2>'
+                             f'<div class="grid">{"".join(map(self.card, chosen))}</div>')
+        if not jobs:
+            parts.append('<p class="empty">لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا.</p>')
+        head = f'<h1>الطلبات الجارية: {len(jobs)}</h1><nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
+        return self.page("الطلبات الجارية", head + "".join(parts), "/site")
+
+    def order_page(self, job):
+        number, stage = order_number(job), self.view["statuses"][job.key]
+        due, opened, money = self.view["dues"][job.key], is_open(job, self.view), self.money(job)
+        path = f"/site/order/{number}"
+        passed = {name for name, _ in self.view["history"][job.key]}
+        steps = "".join(
+            f'<li class="{"now" if name == stage and opened else "past" if name in passed else ""}">{escape(name)}</li>'
+            for name in ("تصميم", "طباعة", "تحضير", "تركيب", DELIVERED) + ((stage,) if stage in {"تنفيذ", "جاهز"} else ()))
+        steps += f'<li class="{"past" if not due and stage != CANCELLED else "now" if stage == DELIVERED else ""}">الدفع</li>'
+        phone = self.view["phones"].get(self.normalize(job.name))
+        facts = [("الزبون", escape(job.name)),
+                 ("الهاتف", f'<a href="tel:0{phone[4:]}" dir="ltr">0{phone[4:]}</a>' if phone else "غير مسجّل"),
+                 ("الشغل", escape(order_work(job))), ("عند", escape(self.who(job)) if opened else "—"),
+                 ("التسليم", self.due(job).replace("التسليم ", "") or day_text(job.due) or "—")]
+        if money:
+            facts += [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
+            promise = self.view["promises"].get(self.normalize(job.name))
+            if promise and due:
+                facts.append(("موعد الدفع", day_text(promise.due)))
+        parts = [f"<h1>طلب {number} — {escape(job.name)}</h1>"]
+        parts.append("<p>هذا الطلب ملغي.</p>" if stage == CANCELLED else f'<ul class="steps">{steps}</ul>')
+        if not opened and stage != CANCELLED:
+            parts.append("<p>هذا الطلب مغلق: تم التسليم والدفع بالكامل.</p>")
+        parts.append('<div class="box"><dl>' + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in facts) + "</dl></div>")
+        if opened and stage != DELIVERED:
+            buttons = "".join(
+                f'<button name="stage" value="{escape(name)}"{"" if index == 0 else " class=plain"}'
+                + (f' data-confirm="{READY_WARNING}"' if name == "جاهز" else "") + f">{self.button(stage, name)}</button>"
+                for index, name in enumerate(self.following(job)))
+            parts.append(f'<div class="box"><h2>المرحلة التالية</h2>{self.form(path, f'<div class="row big">{buttons}</div>')}</div>')
+        if opened and due and money:
+            parts.append('<div class="box"><h2>دفع الزبون</h2>' + self.form(path, (
+                f'<div class="row"><label>المبلغ بالشيكل<input name="pay" inputmode="numeric" required value="{due}"></label>'
+                '<label>طريقة الدفع<select name="method"><option>كاش</option><option>تحويل</option></select></label>'
+                "<button>تسجيل الدفعة</button></div>")) + "</div>")
+        if opened:
+            parts.append('<div class="box"><h2>إضافة تفاصيل</h2>' + self.form(path, (
+                '<label>المقاس، النوع، أو أي ملاحظة<textarea name="note" rows="2" maxlength="500" required></textarea></label>'
+                '<button class="plain">حفظ</button>')) + "</div>" + self.changes(job, path, stage, due))
+        notes = self.notes(job)
+        if notes:
+            parts.append('<div class="box"><h2>تفاصيل وملاحظات</h2><ul class="log">'
+                         + "".join(f"<li>{escape(note)}</li>" for note in notes) + "</ul></div>")
+        parts.append('<div class="box"><h2>ما حدث حتى الآن</h2><ul class="log">' + "".join(
+            f"<li>{escape(line)}</li>" for line in self.timeline(job, money)) + "</ul></div>")
+        return self.page(f"طلب {number}", "".join(parts))
+
+    @staticmethod
+    def button(stage, name):
+        return ("تم التركيب" if stage == "تركيب" else "استلمه الزبون") if name == DELIVERED else (
+            f"{FINISHED[stage]}، {BUTTONS[name]}" if stage in FINISHED else BUTTONS[name])
+
+    def changes(self, job, path, stage, due):
+        """The less common changes, folded away."""
+        def one(label, field, button):
+            return self.form(path, f'<div class="row"><label>{label}{field}</label><button class="plain">{button}</button></div>')
+
+        names = "".join(f"<option>{escape(name)}</option>" for name in dict.fromkeys(self.staff.values()))
+        parts = []
+        if stage != DELIVERED:
+            parts.append(one("موعد التسليم", f'<input type="date" name="due" required value="{escape(job.due)}">', "حفظ الموعد"))
+        if due and self.money(job):
+            parts.append(one("متى سيدفع الزبون", '<input type="date" name="promise" required>', "حفظ الموعد"))
+        if names:
+            parts.append(one("تحويل المتابعة إلى", f'<select name="handler">{names}</select>', "تحويل"))
+        if self.manager:
+            options = "".join(f"<option>{escape(name)}</option>" for name in STAGES if name != stage)
+            parts.append(one("تصحيح المرحلة", f'<select name="stage" data-ready="{READY_WARNING}">{options}</select>', "تغيير"))
+            parts.append(self.form(path, '<button class="danger" name="cancel" value="1" data-confirm='
+                                   '"إلغاء الطلب نهائي، ويُخصم الباقي من حساب الزبون. هل تريد إلغاءه؟">إلغاء الطلب</button>'))
+        return "<details><summary>تغيير الموعد أو المسؤول أو المرحلة</summary>" + "".join(
+            f'<div class="box">{part}</div>' for part in parts) + "</details>"
+
+    def notes(self, job):
+        about = re.compile(rf"طلب رقم {order_number(job)}(?!\d)\s*:?\s*")
+        return [about.sub("", entry.detail, count=1) for entry in reversed(self.entries)
+                if entry.kind == "note" and about.search(entry.detail)]
+
+    def timeline(self, job, money):
+        lines, key = [], self.normalize(job.name)
+        for entry in self.entries:
+            if self.normalize(entry.name) != key:
+                continue
+            text = None
+            if entry.key == job.key:
+                text = "فُتح الطلب، والمرحلة: تصميم"
+            elif entry.kind == "status" and entry.detail.partition(" | ")[2] == job.detail:
+                text = f"المرحلة: {entry.detail.partition(' | ')[0]}"
+            elif entry.kind == "handler" and entry.detail.split(" | ", 2)[2] == job.detail:
+                stage, person, _ = entry.detail.split(" | ", 2)
+                text = f"انتقل إلى {person}، والمرحلة: {stage}"
+            elif entry.kind == "reschedule" and entry.detail == job.detail:
+                text = f"موعد التسليم: {day_text(entry.due)}"
+            elif entry.kind == "receipt" and money and re.match(rf"طلب رقم {order_number(job)}(?!\d)", entry.detail):
+                text = f"دفع الزبون {entry.amount:,} ₪"
+            if text:
+                by = self.person(entry.source)
+                lines.append(f"{day_text(entry.day)} — {text}" + (f" — سجّله {by}" if by else ""))
+        return lines
+
+    def new_page(self, values=None):
+        values = {name: escape(text) for name, text in (values or {}).items()}
+        known = "".join(f'<option value="{escape(name)}">' for name, _ in self.view["balances"].values()) if self.manager else ""
+        kinds = "".join(f'<label><input type="radio" name="kind" value="{kind}" required{" checked" if values.get("kind") == kind else ""}>'
+                        f"<span>{kind}</span></label>" for kind in KINDS)
+        body = "<h1>طلب جديد</h1><div class=box>" + self.form("/site/new", f"""
+<label>اسم الزبون الكامل<input name="name" required minlength="2" maxlength="120" list="names" value="{values.get("name", "")}"></label>
+<datalist id="names">{known}</datalist>
+<fieldset><legend>نوع العمل</legend><div class="kinds">{kinds}</div></fieldset>
+<label>التفاصيل: المقاس والعدد والنوع<textarea name="work" rows="3" required maxlength="450">{values.get("work", "")}</textarea></label>
+<div class="row"><label>السعر بالشيكل<input name="price" inputmode="numeric" required value="{values.get("price", "")}"></label>
+<label>العربون، إن دُفع<input name="deposit" inputmode="numeric" value="{values.get("deposit", "")}"></label></div><br>
+<div class="row"><label>موعد التسليم<input type="date" name="due" value="{values.get("due", "")}"></label>
+<label>هاتف الزبون<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label></div><br>
+<button>فتح الطلب</button>""") + '</div><p class="empty">يبدأ الطلب عند المصمم، وتصله رسالة واتساب بالتفاصيل.</p>'
+        return self.page("طلب جديد", body, "/site/new")
+
+    def customer_page(self, values=None):
+        values = {name: escape(text) for name, text in (values or {}).items()}
+        return self.page("زبون جديد", "<h1>زبون جديد</h1><div class=box>" + self.form("/site/customer", f"""
+<label>اسم الزبون الكامل<input name="name" required minlength="2" maxlength="120" value="{values.get("name", "")}"></label>
+<label>رقم الهاتف<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label>
+<button>إضافة الزبون</button>""") + '</div><p class="empty">إذا كان له شغل الآن، افتح «طلب جديد» مباشرة، فيُضاف الزبون معه.</p>', "/site/customer")
+
+    def chat_page(self, rows, busy=False):
+        """This person's conversation with the shop's assistant, the same one as on WhatsApp."""
+        talk = "".join(f'<p class="me">{escape(asked)}</p><p class="shop">{escape(reply)}</p>' for asked, reply in rows)
+        if busy:
+            talk = '<p class="shop">تُجاب رسالة أخرى الآن. حدّث الصفحة بعد لحظات لترى المحادثة.</p>'
+        hint = ("اكتب بحرية: ماذا أُنجز، من دفع، أو أي سؤال." if self.manager else "اكتب مثلًا: طلب 5 جاهز")
+        return self.page("محادثة", f'<h1>محادثة</h1><div class="chat">{talk}</div><div class="box" id="end">' + self.form(
+            "/site/chat", f'<label>{hint}<textarea name="text" rows="3" maxlength="4000" required></textarea></label>'
+            '<button data-wait="جارٍ الرد…">إرسال</button>') + "</div>", "/site/chat")
+
+    def today_page(self, back):
+        day = (date.fromisoformat(self.today) - timedelta(days=back)).isoformat()
+        groups, seen = {}, set()
+        for entry in self.entries:
+            if entry.day == day and entry.key not in seen:
+                seen.add(entry.key)
+                groups.setdefault(self.person(entry.source) or "بلا اسم", []).append(
+                    describe(entry, self.view["results"][entry.key]))
+        links = f'<p><a href="/site/today?d={back + 1}">اليوم السابق</a>' + (
+            f' — <a href="/site/today?d={back - 1}">اليوم التالي</a>' if back else "") + "</p>"
+        body = f"<h1>ماذا أُنجز {'اليوم' if back == 0 else 'أمس' if back == 1 else ''} {day_text(day)}</h1>{links}"
+        for name, lines in groups.items():
+            body += (f'<div class="box"><h2>{escape(name)} <span>({len(lines)})</span></h2><ul class="log">'
+                     + "".join(f"<li>{escape(line)}</li>" for line in lines) + "</ul></div>")
+        return self.page("ماذا أُنجز", body + ("" if groups else '<p class="empty">لم يُسجَّل شيء في هذا اليوم.</p>'), "/site/today")

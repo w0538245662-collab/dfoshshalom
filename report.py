@@ -137,6 +137,9 @@ def daily_report(ledger, view, today, payables, months, who):
                 jobs([job for job in working if status[job.key] == "تصميم"])),
         section(f"عند العمال{' (' + others + ')' if others else ''}",
                 jobs([job for job in working if status[job.key] in {"تنفيذ", "قيد العمل"}])),
+        *(section(title, jobs(chosen)) for title, stage in (("في الطباعة", "طباعة"), ("في التحضير", "تحضير"),
+                                                            ("بانتظار التركيب", "تركيب"))
+          if (chosen := [job for job in working if status[job.key] == stage])),
         section("جاهز للتسليم", jobs([job for job in working if status[job.key] == "جاهز"])),
         section("متابعة الطلبات حتى الإغلاق", followed[:15]),
         section("اتصالات التحصيل اليوم", calls),
@@ -144,7 +147,7 @@ def daily_report(ledger, view, today, payables, months, who):
     ))
 
 
-def evening_report(entries, view, today, who):
+def evening_report(entries, view, today, who, person=lambda source: ""):
     """What was recorded today and what is still open. Built from the ledger without Claude."""
     now, tomorrow = today.isoformat(), (today + timedelta(days=1)).isoformat()
     status, dues = view["statuses"], view["dues"]
@@ -160,6 +163,9 @@ def evening_report(entries, view, today, who):
     def money(kind):
         return [f"• {entry.name}: {entry.amount:,} ₪" for entry in saved if entry.kind == kind]
 
+    # Who recorded the last step of each order: the order's text ends both kinds of row.
+    recorded = {(entry.name, entry.detail.split(" | ", 1 if entry.kind == "status" else 2)[-1]): person(entry.source)
+                for entry in saved if entry.kind in {"status", "handler"}}
     moved = []
     for job in view["jobs"]:
         stages = [stage for stage, day in view["history"][job.key] if day == now]
@@ -174,6 +180,8 @@ def evening_report(entries, view, today, who):
             moved.append(label + ("مغلق: تم التسليم والدفع بالكامل" if job.kind == "order" else DELIVERED))
         else:
             moved.append(label + f"وصل إلى: {status[job.key]}")
+        if recorded.get((job.name, job.detail)):
+            moved[-1] += f" — سجّله {recorded[job.name, job.detail]}"
 
     new = [f"• {short(order_label(job))} — {job.name} — {job.amount:,} ₪"
            for job in view["jobs"] if job.day == now]

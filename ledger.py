@@ -28,7 +28,7 @@ OPERATIONS = {
     "رقم": "phone",
 }
 DELIVERED, CANCELLED = "تم التسليم", "ملغي"
-JOB_STATUSES = ("جديد", "تصميم", "تنفيذ", "جاهز", DELIVERED, CANCELLED)
+JOB_STATUSES = ("جديد", "تصميم", "تنفيذ", "طباعة", "تحضير", "جاهز", "تركيب", DELIVERED, CANCELLED)
 # An "order" is a numbered card, stored as detail "number | work"; its price is charged to the
 # customer. The older "job" kind has no number and never changed a balance.
 ORDER_DETAIL = re.compile(r"(\d+) \| (.+)", re.DOTALL)

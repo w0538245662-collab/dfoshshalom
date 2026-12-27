@@ -11,6 +11,7 @@ ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
 PRODUCTION_PHONE = "+972509968991"  # runs the workers
 STATUS_WORDS = {status: status for status in JOB_STATUSES} | {
     "قيد العمل": "تنفيذ", "للتصميم": "تصميم", "التصميم": "تصميم", "للتنفيذ": "تنفيذ", "التنفيذ": "تنفيذ",
+    "للطباعة": "طباعة", "الطباعة": "طباعة", "للتحضير": "تحضير", "التحضير": "تحضير", "للتركيب": "تركيب", "التركيب": "تركيب",
     "تسلم": DELIVERED, "تم التركيب": DELIVERED, "ركبناه": DELIVERED, "تركب": DELIVERED, "انلغي": CANCELLED, "الغاء": CANCELLED,
     "מוכן": "جاهز", "מוכנה": "جاهز", "הותקן": DELIVERED, "הותקנה": DELIVERED, "נמסר": DELIVERED, "נמסרה": DELIVERED,
 }
@@ -56,6 +57,7 @@ LISTS = {
     "طلبات اليوم": "today", "تسليم اليوم": "today", "طلبات غدا": "tomorrow", "تسليم غدا": "tomorrow",
     "طلبات بكرا": "tomorrow", "تسليم بكرا": "tomorrow",
     "طلبات غير مدفوعة": "unpaid", "الطلبات غير المدفوعة": "unpaid",
+    "طلبات الطباعة": "طباعة", "طلبات التحضير": "تحضير", "طلبات التركيب": "تركيب",
     "طلبات التصميم": "تصميم", "طلبات التنفيذ": "تنفيذ", "طلبات جاهزة": "جاهز", "الطلبات الجاهزة": "جاهز",
 }
 
@@ -138,7 +140,7 @@ def daily_tasks(view, designers, today, normalize):
                             + (" (فات الموعد)" if promise and promise.due < today else "") if due else "\nمدفوع بالكامل"))
         later = [job for job in jobs if view["statuses"][job.key] != "تصميم"]
         number = order_number((later or jobs)[0])
-        help_text = (f"أين وصل: طلب {number} جاهز، أو: طلب {number} تم التركيب\n"
+        help_text = (f"أين وصل: طلب {number} طباعة، أو تحضير، أو تركيب، أو تم التركيب\n"
                      f"متى ينتهي: طلب {number} تسليم 30/12/2026\nمتى يدفع الزبون: طلب {number} موعد 30/12/2026\n"
                      f"دفع الزبون: طلب {number} دفع 200 كاش\nدفع كل المبلغ وانتهى: طلب {number} مغلق" if later else
                      f"انتهى التصميم: طلب {number} جاهز\nمتى ينتهي: طلب {number} تسليم 30/12/2026")
@@ -146,7 +148,7 @@ def daily_tasks(view, designers, today, normalize):
             f"صباح الخير. الطلبات التي عندك للمتابعة ({len(jobs)}):", *lines,
             *([f"و{len(jobs) - 20} غيرها"] if len(jobs) > 20 else []),
             f"حدّث كل طلب اليوم: ماذا أنجزت، ومتى ينتهي؟ أمثلة على الطلب {number}:\n{help_text}\n"
-            f"تحويله إلى شخص آخر: طلب {number} متابعة ثم الاسم"))[:4000]
+            f"تحويله إلى شخص آخر: طلب {number} متابعة ثم الاسم\nأو من الموقع: اكتب «الموقع» ليصلك الرابط"))[:4000]
     return messages
 
 
@@ -348,6 +350,20 @@ def notices(entries, view, designers, normalize):
                         + (f"\nموعد التسليم: {job.due}" if job.due else "")
                         + f"\nالباقي للدفع: {view['dues'][job.key]:,} ₪\nعند الانتهاء اكتب: طلب {number} جاهز")
                 result.append((entry, phone, text, f"المسؤول {person}"))
+        if entry.kind == "status" and entry.detail.startswith(("طباعة | ", "تحضير | ")):
+            # Straight from design to a production stage: whoever takes over is told, once.
+            stage, _, detail = entry.detail.partition(" | ")
+            job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail
+                        and normalize(job.name) == normalize(entry.name)), None)
+            if job and [name for name, _ in view["history"][job.key][-2:]] == ["تصميم", stage]:
+                phone, person = responsible(job, view, staff, designers, normalize)
+                if phone != entry.source:
+                    number = order_number(job)
+                    text = (f"مطبعة السلام — انتهى التصميم، والمرحلة الآن: {stage}\nطلب رقم {number}\nالزبون: {job.name}\n"
+                            f"{customer_phone(job, view, normalize)}\nالشغل: {order_work(job)}"
+                            + (f"\nموعد التسليم: {job.due}" if job.due else "")
+                            + f"\nالباقي للدفع: {view['dues'][job.key]:,} ₪\nعندما ينتقل إلى التركيب اكتب: طلب {number} تركيب")
+                    result.append((entry, phone, text, f"المسؤول {person}"))
         if entry.kind == "status" and entry.detail.startswith("جاهز | "):
             detail = entry.detail.partition(" | ")[2]
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail
@@ -412,7 +428,7 @@ def closed_line(view, event_key, number):
 
 
 def pay(match, ledger, view, event_key, sender, today, normalize):
-    """Record money for one order. The last payment closes an order that is past design."""
+    """Record money for one order. The last payment closes it, unless its stage says that work remains."""
     if event_key not in view["results"]:
         given = (match[match.re.groups] if match.re is OWN_PAYMENT else
                  match[1] or match[match.re.groups] if match.re is CHARGED else match[1])
@@ -440,7 +456,7 @@ def pay(match, ledger, view, event_key, sender, today, normalize):
         method = METHODS.get(match["method"])
         rows = [Entry(event_key, today, "receipt", job.name, amount,
                       f"طلب رقم {number}" + (f" | {method}" if method else ""), "", sender)]
-        if amount == due and view["statuses"][job.key] not in {"تصميم", DELIVERED}:
+        if amount == due and view["statuses"][job.key] not in {"تصميم", "طباعة", "تحضير", "تركيب", DELIVERED}:
             rows.append(Entry(event_key + "+closed", today, "status", job.name, 0, f"{DELIVERED} | {job.detail}", "", sender))
         ledger.append(*rows)
         view = project(ledger.read(), normalize)
