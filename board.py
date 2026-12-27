@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from html import escape
 from urllib.parse import quote
 
-from ledger import CANCELLED, DELIVERED, describe, is_open, order_number, order_work
+from ledger import CANCELLED, DELIVERED, describe, former_customers, is_open, order_number, order_work
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -197,6 +197,11 @@ class Site:
         self.entries, self.view, self.manager, self.holds = entries, view, manager, holds
         self.who, self.person, self.staff, self.today = who, person, staff, today
         self.csrf, self.normalize, self.nonce, self.flash = csrf, normalize, nonce, flash
+        self.former = former_customers(entries, normalize)
+
+    def warning(self, job):
+        """What to confirm before "ready", which tells the customer unless they are from before these messages."""
+        return "" if self.normalize(job.name) in self.former else READY_WARNING
 
     def visible(self, job):
         return self.manager or is_open(job, self.view) and self.holds(job)
@@ -242,7 +247,7 @@ class Site:
         else:
             step = self.following(job)[0]
             actions = self.form(path, '<input type="hidden" name="back" value="1">'
-                                f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(stage, step)}؟{" " + READY_WARNING if step == "جاهز" else ""}">'
+                                f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(stage, step)}؟{" " + self.warning(job) if step == "جاهز" else ""}">'
                                 f"{self.button(stage, step)}</button>") + f'<a class="act" href="{path}">فتح</a>'
         return f'<div class="card"><a class="open" href="{path}">{inner}</a><div class="go">{actions}</div></div>'
 
@@ -300,7 +305,7 @@ class Site:
         if opened and stage != DELIVERED:
             buttons = "".join(
                 f'<button name="stage" value="{escape(name)}"{"" if index == 0 else " class=plain"}'
-                + (f' data-confirm="{READY_WARNING}"' if name == "جاهز" else "") + f">{self.button(stage, name)}</button>"
+                + (f' data-confirm="{self.warning(job)}"' if name == "جاهز" else "") + f">{self.button(stage, name)}</button>"
                 for index, name in enumerate(self.following(job)))
             parts.append(f'<div class="box"><h2>المرحلة التالية</h2>{self.form(path, f'<div class="row big">{buttons}</div>')}</div>')
         if opened and due and money:
@@ -340,7 +345,7 @@ class Site:
             parts.append(one("تحويل المتابعة إلى", f'<select name="handler">{names}</select>', "تحويل"))
         if self.manager:
             options = "".join(f"<option>{escape(name)}</option>" for name in STAGES if name != stage)
-            parts.append(one("تصحيح المرحلة", f'<select name="stage" data-ready="{READY_WARNING}">{options}</select>', "تغيير"))
+            parts.append(one("تصحيح المرحلة", f'<select name="stage" data-ready="{self.warning(job)}">{options}</select>', "تغيير"))
             parts.append(self.form(path, '<button class="danger" name="cancel" value="1" data-confirm='
                                    '"إلغاء الطلب نهائي، ويُخصم الباقي من حساب الزبون. هل تريد إلغاءه؟">إلغاء الطلب</button>'))
         return "<details><summary>تغيير الموعد أو المسؤول أو المرحلة</summary>" + "".join(
@@ -387,7 +392,7 @@ class Site:
 <label>العربون، إن دُفع<input name="deposit" inputmode="numeric" value="{values.get("deposit", "")}"></label></div><br>
 <div class="row"><label>موعد التسليم<input type="date" name="due" value="{values.get("due", "")}"></label>
 <label>هاتف الزبون<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label></div><br>
-<button>فتح الطلب</button>""") + '</div><p class="empty">يظهر الطلب مباشرة في الطلبات الجارية عند المصمم، وتصله رسالة واتساب بالتفاصيل.</p>'
+<button>فتح الطلب</button>""") + '</div><p class="empty">يظهر الطلب مباشرة في الطلبات الجارية عند المصمم، وتصله رسالة واتساب بالتفاصيل. الزبون الجديد تصله رسالة ترحيب بأن العمل بدأ، إذا كتبت رقم هاتفه.</p>'
         return self.page("طلب جديد", body, "/site/new")
 
     def chat_page(self, rows, busy=False):

@@ -312,8 +312,10 @@ def follow_up(entries, view, today, normalize):
     return lines
 
 
-def notices(entries, view, designers, normalize):
-    """Messages that follow from just-saved entries: (entry, phone or None, text, who)."""
+def notices(entries, view, designers, normalize, known=None, former=frozenset()):
+    """Messages that follow from just-saved entries: (entry, phone or None, text, who).
+    known: normalized names that had business with the shop before these entries; anyone else is welcomed.
+    former: customers from before automatic messages, who get none."""
     result = []
     staff = staff_phones(view, designers, normalize)
     for entry in entries:
@@ -338,6 +340,10 @@ def notices(entries, view, designers, normalize):
                 if view["phones"].get(normalize(name)) == entry.source:
                     continue  # opened by the designer
                 result.append((entry, view["phones"].get(normalize(name)), text, f"المصمم {name}"))
+            if known is not None and normalize(entry.name) not in known | former:
+                text = (f"مرحبًا {entry.name}،\nأهلًا وسهلًا بكم في مطبعة السلام.\n"
+                        f"سجّلنا طلبكم رقم {order_number(entry)} وبدأنا العمل عليه: {order_work(entry)}.\nشكرًا لثقتكم.")
+                result.append((entry, view["phones"].get(normalize(entry.name)), text, f"الزبون {entry.name}"))
         if entry.kind == "status" and entry.detail.startswith("تنفيذ | "):
             detail = entry.detail.partition(" | ")[2]
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail
@@ -368,11 +374,11 @@ def notices(entries, view, designers, normalize):
             detail = entry.detail.partition(" | ")[2]
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail
                         and normalize(job.name) == normalize(entry.name)), None)
-            if job is None or view["statuses"][job.key] != "جاهز":
+            if job is None or view["statuses"][job.key] != "جاهز" or normalize(job.name) in former:
                 continue
             due = view["dues"][job.key]
             text = (f"مرحبًا {job.name}،\nطلبكم رقم {order_number(job)} من مطبعة السلام جاهز: {order_work(job)}.\n"
-                    + (f"المبلغ الباقي: {due:,} ₪.\n" if due else "الطلب مدفوع بالكامل.\n") + "شكرًا لكم.")
+                    + (f"المبلغ المتفق عليه: {job.amount:,} ₪.\n" if due else "مدفوع كاملًا.\n") + "شكرًا لكم.")
             result.append((entry, view["phones"].get(normalize(job.name)), text, f"الزبون {job.name}"))
     return result
 

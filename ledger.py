@@ -45,6 +45,9 @@ NEW_CUSTOMER = re.compile(
 )
 
 
+# Only customers registered from this day on get automatic messages.
+CUSTOMER_MESSAGES_FROM = "2026-12-27"
+
 class LedgerUnavailable(Exception):
     pass
 
@@ -116,6 +119,12 @@ def order_work(job):
 def order_label(job):
     number = order_number(job)
     return f"طلب {number}: {order_work(job)}" if number else job.detail
+
+
+def former_customers(entries, normalize):
+    """Normalized names of customers from before automatic customer messages; they get none."""
+    return {normalize(entry.name) for entry in entries if entry.day < CUSTOMER_MESSAGES_FROM and entry.kind in {
+        "opening", "customer", "debt", "receipt", "historical_receipt", "check", "job", "order"}}
 
 
 def order_entries(key, day, name, amount, work, deposit, due, source, view, phone=""):

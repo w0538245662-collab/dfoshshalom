@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 import board
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
+from ledger import (ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, former_customers, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project)
 from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command,
@@ -517,7 +517,10 @@ def send_notices(event_key, api_key, account_id, ask=True):
     view = project(entries, normalize_name)
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     lines = []
-    for entry, phone, text, who in notices(saved, view, designers, normalize_name):
+    known = {normalize_name(entry.name) for entry in entries if entry not in saved and entry.kind in {
+        "opening", "debt", "receipt", "historical_receipt", "check", "job", "order"}}
+    for entry, phone, text, who in notices(saved, view, designers, normalize_name, known,
+                                          former_customers(entries, normalize_name)):
         if not phone:
             name = who.split(" ", 1)[1]
             lines.append(f"لم تُرسل رسالة إلى {who}: رقمه غير مسجّل. اكتب: رقم | {name} | 05...")
