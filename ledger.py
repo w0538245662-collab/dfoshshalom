@@ -359,6 +359,8 @@ class SheetLedger:
     def __init__(self, spreadsheet_id):
         self.spreadsheet_id = spreadsheet_id
         self.service = None
+        self.sheets = None
+        self.cells = None
 
     def values(self):
         if self.service is None:
@@ -373,7 +375,11 @@ class SheetLedger:
             )
             http = google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http(timeout=8))
             self.service = build("sheets", "v4", http=http, cache_discovery=False)
-        return self.service.spreadsheets().values()
+        if self.cells is None:
+            # Built once: every new resource object costs several megabytes in the Google library.
+            self.sheets = self.service.spreadsheets()
+            self.cells = self.sheets.values()
+        return self.cells
 
     def read(self):
         try:
@@ -476,7 +482,8 @@ class SheetLedger:
     def chats(self):
         """Return [key, time, sender, question, reply] rows, creating the tab on first use."""
         try:
-            sheets = self.values() and self.service.spreadsheets()
+            self.values()
+            sheets = self.sheets
             tabs = sheets.get(spreadsheetId=self.spreadsheet_id,
                               fields="sheets.properties.title").execute().get("sheets", [])
             if CHATS_TITLE not in {tab["properties"]["title"] for tab in tabs}:
