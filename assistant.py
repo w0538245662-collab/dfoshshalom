@@ -51,7 +51,9 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - في المخزون: «وصل» أو «ضيف» تعني add، و«استعملنا» أو «خلص» أو «بعنا» تعني remove، و«صار عندي» أو «تصحيح» أو «العدد الصحيح» تعني set. إذا لم يتضح هل العدد إضافة أم المجموع الموجود فاسأل. إذا كان للصنف أكثر من مقاس ولم يُذكر المقاس فاسأل أيها المقصود.
 - إذا رفضت الأداة الحفظ فاشرح السبب واسأل عما ينقص.
 - لا تقل إنك حفظت شيئًا إلا إذا نجحت الأداة. النظام يضيف سطر تأكيد لكل ما حُفظ قبل ردك، فلا تكرّر التأكيد. إذا لم يبقَ ما تقوله بعد الحفظ فاكتب فقط: تم.
-- لا يمكنك حذف سجل، ولا إرسال رسائل لأشخاص آخرين، ولا تذكير أحد لاحقًا. لا تَعِد بذلك."""
+- send_message ترسل رسالة واتساب الآن إلى شخص رقمه مسجّل. استخدمها فقط إذا طلب المسؤول صراحة في رسالته الأخيرة إرسال شيء إلى شخص محدد. انقل ما طلبه بأمانة ولا تضف مبلغًا أو موعدًا أو وعدًا لم يذكره. إذا كان المستلم زبونًا ولم يكتب المسؤول نص الرسالة، فاعرض النص عليه أولًا وأرسله بعد موافقته.
+- موقع متابعة الطلبات له رابط شخصي: يصل لمن يكتب على واتساب كلمة «الموقع» وحدها.
+- لا يمكنك حذف سجل، ولا تذكير أحد لاحقًا، ولا تغيير الموقع أو البرنامج نفسه. لا تَعِد بذلك."""
 
 
 def tool(name, description, properties):
@@ -130,6 +132,10 @@ TOOLS = [
         "unit": {**TEXT, "description": "الوحدة، مثل رول أو قطعة. مطلوبة مع الصنف الجديد"},
         "category": {**TEXT, "description": "فئة الصنف الجديد، أو نص فارغ"},
     }),
+    tool("send_message", "يرسل رسالة واتساب من رقم المطبعة إلى زبون أو عامل أو مسؤول رقمه مسجّل.", {
+        "name": {**TEXT, "description": "اسم المستلم كما هو مسجّل"},
+        "text": {**TEXT, "description": "نص الرسالة كما ستصل إلى المستلم"},
+    }),
     tool("save_note", "يحفظ معلومة عامة لا تناسب الأدوات الأخرى.", {
         "subject": {**TEXT, "description": "الاسم أو الموضوع باختصار"},
         "text": TEXT,
@@ -175,8 +181,9 @@ def stock_number(value):
 class Session:
     """Validated writes for one WhatsApp message."""
 
-    def __init__(self, ledger, event_key, sender, day, normalize, match):
+    def __init__(self, ledger, event_key, sender, day, normalize, match, send=None):
         self.ledger = ledger
+        self.send = send
         self.event_key = event_key
         self.sender = sender
         self.day = day
@@ -445,6 +452,31 @@ class Session:
             raise ValueError("سُجّل التعديل لكن العدد لم يظهر في جدول المخزون. أخبر المسؤول أن يراجعه.")
         return confirmation
 
+    def send_message(self, name, text):
+        """Send a WhatsApp message to someone whose number is registered, and record who asked for it."""
+        text = str(text).strip()
+        if not 2 <= len(text) <= 1000:
+            raise ValueError("نص الرسالة ناقص أو طويل جدًا.")
+        view = project(self.ledger.read(), self.normalize)
+        staff = {self.normalize(who): (who, phone) for who, phone in staff_phones(
+            view, designer_names(self.ledger.workers(), self.normalize), self.normalize).items()}
+        wanted = self.normalize(clean(name, 2, 120, "الاسم"))
+        if wanted in staff:
+            name, phone = staff[wanted]
+        else:
+            workers = [worker for worker, _ in self.ledger.workers() if self.normalize(worker) == wanted]
+            name = workers[0] if workers else self.customer(view, name, False)
+            phone = view["phones"].get(self.normalize(name))
+        if not phone:
+            raise ValueError(f"رقم {name} غير مسجّل. لم تُرسل الرسالة. اطلب رقمه.")
+        entry = Entry(self.key("message", phone, text), self.day, "note", name, 0,
+                      f"رسالة واتساب أُرسلت إليه: {' '.join(text.split())}", "", self.sender)
+        if entry.key in view["results"]:
+            return self.confirm(describe(entry, view["results"][entry.key]))
+        if self.send is None or not self.send(phone, entry.key, text):
+            raise ValueError("تعذّر إرسال الرسالة الآن. لم تُرسل.")
+        return self.write(entry)
+
     def save_note(self, subject, text):
         subject = clean(subject, 2, 120, "الموضوع")
         text = clean(text, 2, 1000, "الملاحظة")
@@ -460,7 +492,8 @@ class Session:
                     "set_delivery_date": self.set_delivery_date, "open_order": self.open_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
                     "update_stock": self.update_stock,
-                    "add_product": self.add_product, "save_note": self.save_note}
+                    "add_product": self.add_product, "save_note": self.save_note,
+                    "send_message": self.send_message}
         try:
             content, failed = handlers[block.name](**block.input), False
         except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -527,11 +560,11 @@ def ask_claude(client, session, system, messages):
     raise AssistantUnavailable
 
 
-def respond(client, ledger, text, event_key, sender, now, history, payables, normalize, match):
+def respond(client, ledger, text, event_key, sender, now, history, payables, normalize, match, send=None):
     """Answer one message. Raises AssistantUnavailable only when nothing was saved for it."""
     entries = ledger.read()
     view = project(entries, normalize)
-    session = Session(ledger, event_key, sender, now.date().isoformat(), normalize, match)
+    session = Session(ledger, event_key, sender, now.date().isoformat(), normalize, match, send)
     earlier = [describe(entry, view["results"][entry.key])
                for entry in entries if entry.key.startswith(event_key + "-")]
     for entry in entries:

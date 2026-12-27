@@ -77,6 +77,10 @@ fieldset{border:0;padding:0;margin:0 0 12px}legend{font-size:14px;color:var(--so
 .chat{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
 .chat p{margin:0;padding:8px 12px;border-radius:8px;max-width:85%;white-space:pre-line;overflow-wrap:anywhere}
 .chat .me{align-self:flex-start;background:#dcebe3}.chat .shop{align-self:flex-end;background:var(--paper);border:1px solid var(--line)}
+.chat .wait{color:var(--soft)}.chat .bad{border-color:var(--late)}
+.say{position:sticky;bottom:0;background:var(--ground);padding:10px 0;display:flex;gap:8px;align-items:end}
+.say label{flex:1;margin:0}.say textarea{min-height:52px;resize:none}.say button{min-height:52px}
+.tips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 6px}.tips button{min-height:42px;padding:4px 14px;font-size:15px}
 .card b{display:block}
 .card p{margin:2px 0 8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .box{margin:0 0 12px}
@@ -115,6 +119,30 @@ document.addEventListener('submit',function(e){
   setTimeout(function(){document.querySelectorAll('button').forEach(function(x){x.disabled=true})},0);
 });
 window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
+var talk=document.querySelector('.chat'),say=document.querySelector('form.say');
+function bubble(who,text){var p=document.createElement('p');p.className=who;p.textContent=text;talk.append(p);scrollTo(0,document.body.scrollHeight);return p}
+if(say){
+  var box=say.elements.text,go=say.querySelector('button[data-wait]');
+  scrollTo(0,document.body.scrollHeight);
+  box.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(hover:hover)').matches){e.preventDefault();say.requestSubmit()}});
+  document.querySelectorAll('[data-say]').forEach(function(b){b.addEventListener('click',function(){if(!go.disabled){box.value=b.dataset.say;say.requestSubmit()}})});
+  say.addEventListener('submit',function(e){
+    e.preventDefault();e.stopPropagation();
+    var text=box.value.trim();if(!text||go.disabled)return;
+    var body=new URLSearchParams(new FormData(say)),mine=bubble('me',text),wait=bubble('shop wait','يكتب…');
+    box.value='';go.disabled=true;
+    fetch(say.getAttribute('action'),{method:'POST',body:body}).then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(html){
+      var next=new DOMParser().parseFromString(html,'text/html'),form=next.querySelector('form.say'),told=next.querySelector('.flash'),all=next.querySelectorAll('.chat .me');
+      if(!form)throw 0;
+      wait.remove();
+      if(all.length&&all[all.length-1].textContent.trim()===text)talk.innerHTML=next.querySelector('.chat').innerHTML;
+      if(told)bubble('shop',told.textContent);
+      ['csrf','op'].forEach(function(n){say.elements[n].value=form.elements[n].value});
+      scrollTo(0,document.body.scrollHeight);
+    }).catch(function(){wait.remove();mine.remove();box.value=text;bubble('shop bad','لم يصل الرد. اضغط «إرسال» مرة أخرى، ولن يتكرر الحفظ.')
+    }).then(function(){go.disabled=false;box.focus()});
+  });
+}
 """
 LOGIN_SCRIPT = """
 var t=location.hash.slice(1),p=document.getElementById('state');
@@ -180,7 +208,7 @@ class Site:
         return self.manager or self.view["statuses"][job.key] != "تصميم"
 
     def page(self, title, body, current=""):
-        links = [("/site", "الطلبات"), ("/site/new", "طلب جديد"), ("/site/customer", "زبون جديد"),
+        links = [("/site", "الطلبات"), ("/site/new", "طلب جديد"),
                  ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
         nav = "".join(f'<a href="{path}"{" aria-current=page" if path == current else ""}>{name}</a>' for path, name in links)
         return page(title, body, self.nonce, nav, self.flash)
@@ -350,7 +378,7 @@ class Site:
         known = "".join(f'<option value="{escape(name)}">' for name, _ in self.view["balances"].values()) if self.manager else ""
         kinds = "".join(f'<label><input type="radio" name="kind" value="{kind}" required{" checked" if values.get("kind") == kind else ""}>'
                         f"<span>{kind}</span></label>" for kind in KINDS)
-        body = "<h1>طلب جديد</h1><div class=box>" + self.form("/site/new", f"""
+        body = "<h1>طلب جديد</h1><p class=empty>إذا كان الزبون جديدًا، يُسجَّل وحده مع طلبه.</p><div class=box>" + self.form("/site/new", f"""<input type="hidden" name="back" value="1">
 <label>اسم الزبون الكامل<input name="name" required minlength="2" maxlength="120" list="names" value="{values.get("name", "")}"></label>
 <datalist id="names">{known}</datalist>
 <fieldset><legend>نوع العمل</legend><div class="kinds">{kinds}</div></fieldset>
@@ -359,25 +387,23 @@ class Site:
 <label>العربون، إن دُفع<input name="deposit" inputmode="numeric" value="{values.get("deposit", "")}"></label></div><br>
 <div class="row"><label>موعد التسليم<input type="date" name="due" value="{values.get("due", "")}"></label>
 <label>هاتف الزبون<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label></div><br>
-<button>فتح الطلب</button>""") + '</div><p class="empty">يبدأ الطلب عند المصمم، وتصله رسالة واتساب بالتفاصيل.</p>'
+<button>فتح الطلب</button>""") + '</div><p class="empty">يظهر الطلب مباشرة في الطلبات الجارية عند المصمم، وتصله رسالة واتساب بالتفاصيل.</p>'
         return self.page("طلب جديد", body, "/site/new")
-
-    def customer_page(self, values=None):
-        values = {name: escape(text) for name, text in (values or {}).items()}
-        return self.page("زبون جديد", "<h1>زبون جديد</h1><div class=box>" + self.form("/site/customer", f"""
-<label>اسم الزبون الكامل<input name="name" required minlength="2" maxlength="120" value="{values.get("name", "")}"></label>
-<label>رقم الهاتف<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label>
-<button>إضافة الزبون</button>""") + '</div><p class="empty">إذا كان له شغل الآن، افتح «طلب جديد» مباشرة، فيُضاف الزبون معه.</p>', "/site/customer")
 
     def chat_page(self, rows, busy=False):
         """This person's conversation with the shop's assistant, the same one as on WhatsApp."""
         talk = "".join(f'<p class="me">{escape(asked)}</p><p class="shop">{escape(reply)}</p>' for asked, reply in rows)
         if busy:
             talk = '<p class="shop">تُجاب رسالة أخرى الآن. حدّث الصفحة بعد لحظات لترى المحادثة.</p>'
-        hint = ("اكتب بحرية: ماذا أُنجز، من دفع، أو أي سؤال." if self.manager else "اكتب مثلًا: طلب 5 جاهز")
-        return self.page("محادثة", f'<h1>محادثة</h1><div class="chat">{talk}</div><div class="box" id="end">' + self.form(
-            "/site/chat", f'<label>{hint}<textarea name="text" rows="3" maxlength="4000" required></textarea></label>'
-            '<button data-wait="جارٍ الرد…">إرسال</button>') + "</div>", "/site/chat")
+        hint = "اكتب أمرًا أو سؤالًا أو تحديثًا…" if self.manager else "اكتب مثلًا: طلب 5 جاهز"
+        about = ('<p class="empty">اكتب بحرية وسيُنفَّذ فورًا، مثل: «أحمد دفع 500 كاش»، «طلب 3 خلصت الطباعة»، '
+                 "«ابعث لعماد أن القارمة جاهزة».</p>" if self.manager else "")
+        tips = "".join(f'<button type="button" class="plain" data-say="{text}">{text}</button>'
+                       for text in ("ملخص اليوم", "التقرير اليومي", "الطلبات المفتوحة")) if self.manager else ""
+        form = self.form("/site/chat", f'<label><textarea name="text" rows="1" maxlength="4000" required '
+                         f'aria-label="{hint}" placeholder="{hint}"></textarea></label><button data-wait="جارٍ الرد…">إرسال</button>')
+        return self.page("محادثة", f'<h1>محادثة</h1>{about}<div class="chat" aria-live="polite">{talk}</div>'
+                         f'<div class="tips" id="end">{tips}</div>' + form.replace("<form ", '<form class="say" ', 1), "/site/chat")
 
     def today_page(self, back):
         day = (date.fromisoformat(self.today) - timedelta(days=back)).isoformat()

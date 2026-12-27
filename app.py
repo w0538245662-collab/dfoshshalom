@@ -37,7 +37,7 @@ REPORT_HOURS = range(8, 14)
 EVENING_PHONES = REPORT_PHONES + (PRODUCTION_PHONE,)
 EVENING_HOURS = range(18, 22)
 PAGE_REQUESTS = {"صفحة الطلبات", "رابط الطلبات", "صفحة الطلبات الجارية"}
-SITE_REQUESTS = {"الموقع", "موقع", "رابط الموقع", "موقع الطلبات", "האתר", "אתר"}
+SITE_REQUESTS = {"الرابط", "رابط", "اين الرابط", "وين الرابط", "اين الموقع", "وين الموقع", "الموقع", "موقع", "رابط الموقع", "موقع الطلبات", "האתר", "אתר"}
 site_results = OrderedDict()  # what the last site changes said, shown once on the next page
 site_snapshot = None  # the last ledger read, shown while a WhatsApp message is being answered
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
@@ -630,28 +630,6 @@ def site_order_change(site, job, form, event_key, phone):
     return reply
 
 
-def site_new_customer(site, form, event_key, phone):
-    name, number = " ".join(form.get("name", "").replace("|", "/").split()), parse_phone(form.get("phone", ""))
-    if form.get("phone") and not number:
-        raise ValueError("اكتب رقم الهاتف هكذا: 0501234567")
-    if not 2 <= len(name) <= 120:
-        raise ValueError("اكتب اسم الزبون الكامل.")
-    if event_key not in site.view["results"]:
-        existing = site.view["balances"].get(normalize_name(name))
-        close = name_matches(normalize_name(name), [item[0] for item in site.view["balances"].values()])
-        if existing or close:
-            raise ValueError(f"{existing[0]} مسجّل مسبقًا." if existing else
-                             f"يوجد اسم قريب مسجّل: {close[0]}. اكتب الاسم الكامل للتمييز بينهما.")
-        ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
-        if normalize_name(name) in {normalize_name(worker) for worker, _ in ledger.workers()}:
-            raise ValueError("هذا اسم عامل في المطبعة. اكتب اسم الزبون.")
-        rows = [Entry(event_key, site.today, "customer", name, 0, "", "", phone)]
-        if number:
-            rows.append(Entry(event_key + "+phone", site.today, "phone", name, 0, number, "", phone))
-        ledger.append(*rows)
-    return f"أُضيف الزبون {name}."
-
-
 def site_chat(site, form, event_key, phone):
     """Answer free text exactly as WhatsApp would. Returns (reply, whether the chat already shows it)."""
     message = {"type": "text", "text": form.get("text", "")[:4000]}
@@ -667,7 +645,11 @@ def site_chat(site, form, event_key, phone):
         reply = reply or debt_answer(message, balances)
     if reply is None:
         raise ValueError("الرد غير متاح الآن. أعد الإرسال بعد دقيقة.")
-    return reply, any(row[0] == event_key for row in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).chats())
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    if not any(row[0] == event_key for row in ledger.chats()):
+        # Fixed answers are kept too, so the page shows the whole conversation.
+        ledger.append_chat([event_key, f"{datetime.now(ZoneInfo('Asia/Jerusalem')):%Y-%m-%d %H:%M}", phone, message["text"], reply])
+    return reply, True
 
 
 def site_new_order(site, form, event_key, phone):
@@ -699,8 +681,6 @@ def site_change(phone, csrf, page, number, form):
         try:
             if page == "chat":
                 reply, shown = site_chat(site, form, event_key, phone)
-            elif page == "customer":
-                reply = site_new_customer(site, form, event_key, phone)
             else:
                 reply = (site_order_change if job else site_new_order)(site, *([job] if job else []), form, event_key, phone)
         except ValueError as error:
@@ -849,6 +829,16 @@ def quick_reply(message, event_key, sender):
     return reply
 
 
+def send_now(phone, key, text):
+    """Send one message someone asked for. The key makes a repeated attempt send nothing twice."""
+    try:
+        return send_reply(os.environ["MESSENGER_AGENT_API_KEY"], os.environ["PRINT_WHATSAPP_ACCOUNT_ID"],
+                          phone[1:] + "@c.us", "message-" + key, text)
+    except (URLError, OSError) as error:
+        print(f"Requested message not sent ({getattr(error, 'code', 'unavailable')})", flush=True)
+        return False
+
+
 def assistant_reply(message, event_key, sender):
     """Return Claude's reply, or None when the fixed replies should answer instead."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -870,7 +860,7 @@ def assistant_reply(message, event_key, sender):
         history = [(row[3], row[4]) for row in chats if row[2] == sender]
         try:
             reply = respond(claude_client(api_key), ledger, text, event_key, sender, now,
-                            history, payables_text(), normalize_name, name_matches)
+                            history, payables_text(), normalize_name, name_matches, send_now)
         except AssistantUnavailable:
             return None
         try:
@@ -992,10 +982,8 @@ class Handler(BaseHTTPRequestHandler):
         job = site.order(int(number[1])) if number else None
         if job:
             html = site.order_page(job)
-        elif url.path == "/site/new":
+        elif url.path in {"/site/new", "/site/customer"}:  # the second is the old address
             html = site.new_page()
-        elif url.path == "/site/customer":
-            html = site.customer_page()
         elif url.path == "/site/chat":
             rows, busy = [], False
             if site.manager and message_lock.acquire(timeout=3):
@@ -1039,7 +1027,7 @@ class Handler(BaseHTTPRequestHandler):
         number = re.fullmatch(r"/site/order/([0-9]{1,6})", self.path)
         page = self.path.removeprefix("/site/")
         back = form.pop("back", None)
-        if not number and page not in {"new", "customer", "chat"}:
+        if not number and page not in {"new", "chat"}:
             self.send_error(404)
             return
         try:
@@ -1047,10 +1035,10 @@ class Handler(BaseHTTPRequestHandler):
                 phone, csrf, page, int(number[1]) if number else None, form)
         except LedgerUnavailable:
             saved, text, order, site = False, "السجل غير متاح الآن. تحقق إن كان التغيير قد حُفظ قبل أن تعيده.", None, None
-        if not saved and page in {"new", "customer"} and site:
+        if not saved and page == "new" and site:
             # Keep what was typed, next to the reason.
             site.nonce, site.flash = secrets.token_urlsafe(16), (False, text)
-            self.site_page((site.new_page if page == "new" else site.customer_page)(form), site.nonce)
+            self.site_page(site.new_page(form), site.nonce)
             return
         shown = secrets.token_hex(8)
         if text:
