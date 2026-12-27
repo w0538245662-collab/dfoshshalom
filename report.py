@@ -3,10 +3,11 @@
 import re
 from datetime import date, timedelta
 
-from ledger import DELIVERED, order_label
+from ledger import CANCELLED, DELIVERED, is_open, order_label
 from orders import pending
 
 REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
+EVENING_REQUESTS = {"ملخص اليوم", "انجازات اليوم", "شو انجزنا اليوم", "تحديثات اليوم"}
 DAYS_AHEAD = 21
 TOP = 8
 
@@ -141,3 +142,67 @@ def daily_report(ledger, view, today, payables, months, who):
         section("اتصالات التحصيل اليوم", calls),
         section("المال", money),
     ))
+
+
+def evening_report(entries, view, today, who):
+    """What was recorded today and what is still open. Built from the ledger without Claude."""
+    now, tomorrow = today.isoformat(), (today + timedelta(days=1)).isoformat()
+    status, dues = view["statuses"], view["dues"]
+    saved = {entry.key: entry for entry in entries if entry.day == now}.values()
+
+    def short(text, size=160):
+        text = " ".join(text.split())
+        return text if len(text) <= size else text[:size - 1] + "…"
+
+    def limited(lines, size=12):
+        return lines[:size] + ([f"و{len(lines) - size} غيرها"] if len(lines) > size else [])
+
+    def money(kind):
+        return [f"• {entry.name}: {entry.amount:,} ₪" for entry in saved if entry.kind == kind]
+
+    moved = []
+    for job in view["jobs"]:
+        stages = [stage for stage, day in view["history"][job.key] if day == now]
+        if job.day == now:
+            stages = stages[1:]  # opening it is listed under the new orders
+        if not stages:
+            continue
+        label = f"• {short(order_label(job))} — {job.name} — "
+        if status[job.key] == CANCELLED:
+            moved.append(label + "أُلغي")
+        elif not is_open(job, view):
+            moved.append(label + ("مغلق: تم التسليم والدفع بالكامل" if job.kind == "order" else DELIVERED))
+        else:
+            moved.append(label + f"وصل إلى: {status[job.key]}")
+
+    new = [f"• {short(order_label(job))} — {job.name} — {job.amount:,} ₪"
+           for job in view["jobs"] if job.day == now]
+    received = money("receipt")
+    total = sum(entry.amount for entry in saved if entry.kind == "receipt")
+    updates = [line + " (دين جديد)" for line in money("debt")]
+    updates += [line + " (شيك مستلم)" for line in money("check")]
+    updates += [f"• {entry.name}: صُحّح الرصيد إلى {entry.amount:,} ₪" for entry in saved if entry.kind == "adjustment"]
+    updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind == "promise"]
+    updates += [f"• {entry.name}: موعد التسليم {entry.due}" for entry in saved if entry.kind == "reschedule"]
+    updates += [f"• {entry.name}: زبون جديد" for entry in saved if entry.kind == "customer"]
+    updates += [f"• {entry.name}: {short(entry.detail)}" for entry in saved if entry.kind == "note"]
+
+    waiting = [job for job in view["jobs"] if is_open(job, view)]
+    still = [f"• {short(order_label(job))} — {job.name} — {status[job.key]} — عند {who(job)}"
+             + (f" — تسليم {job.due}" if job.due else "")
+             + (f" — الباقي {dues[job.key]:,} ₪" if dues.get(job.key) else "")
+             + ("" if view["updates"].get(job.key, job.day) == now else " — بلا تحديث اليوم")
+             for job in waiting]
+    due = [f"• {short(order_label(job))} — {job.name}" for job in waiting
+           if job.due == tomorrow and status[job.key] != DELIVERED]
+
+    parts = [f"مساء الخير. ملخص مطبعة السلام {now}",
+             section("إنجازات اليوم", limited(moved)),
+             section("طلبات جديدة اليوم", limited(new)),
+             section("المقبوض اليوم" + (f": {total:,} ₪" if total else ""), limited(received)),
+             section("تحديثات أخرى", limited(updates)),
+             section("ما زال مفتوحًا", limited(still)),
+             section("تسليم غدًا", limited(due))]
+    if not saved:
+        parts.append("لم يُسجَّل شيء اليوم. إذا أُنجز شغل أو قُبض مبلغ، اكتبوه هنا.")
+    return "\n\n".join(parts)

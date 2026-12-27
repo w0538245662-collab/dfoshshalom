@@ -18,10 +18,10 @@ from zoneinfo import ZoneInfo
 from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, project)
-from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, STATUS_PATTERN, STATUS_WORDS, card, design_done,
+from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command,
                     notices, order_reply, pending, responsible, staff_phones)
-from report import REPORT_REQUESTS, daily_report
+from report import EVENING_REQUESTS, REPORT_REQUESTS, daily_report, evening_report
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
@@ -30,6 +30,8 @@ message_lock = Lock()
 recent_replies = OrderedDict()
 REPORT_PHONES = ("+972508885806", "+972538245662")  # the owner and the manager
 REPORT_HOURS = range(8, 14)
+EVENING_PHONES = REPORT_PHONES + (PRODUCTION_PHONE,)
+EVENING_HOURS = range(18, 22)
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
 MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو",
@@ -60,7 +62,7 @@ LEDGER_HELP = (
     "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / تنفيذ / جاهز / تم التسليم / ملغي\n"
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
-    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\n\n"
+    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
     "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
@@ -324,6 +326,8 @@ def ledger_reply(message, event_key, sender):
     view = project(ledger_entries, normalize_name)
     if query in REPORT_REQUESTS:
         return report_text(ledger, view), None
+    if query in EVENING_REQUESTS:
+        return evening_text(ledger, ledger_entries, view), None
     if about_order:
         today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
         return order_reply(query, ledger, view, event_key, sender, today, normalize_name), None
@@ -528,19 +532,35 @@ def report_text(ledger, view):
                         lambda job: responsible(job, view, staff, designers, normalize_name)[1])[:4000]
 
 
+def evening_text(ledger, entries, view):
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    designers = designer_names(ledger.workers(), normalize_name)
+    staff = staff_phones(view, designers, normalize_name)
+    return evening_report(entries, view, today,
+                          lambda job: responsible(job, view, staff, designers, normalize_name)[1])[:4000]
+
+
 def send_daily_report(api_key, account_id):
-    """Send today's report and each person's open orders, once each. True when nothing is left for now."""
+    """Send the morning report and each person's open orders, or the evening summary, once each.
+    True when nothing is left for now."""
     now = datetime.now(ZoneInfo("Asia/Jerusalem"))
     day = f"{now:%Y-%m-%d}"
-    if now.hour not in REPORT_HOURS or f"daily-{day}" in recent_replies:
+    evening = now.hour in EVENING_HOURS
+    done = f"{'evening' if evening else 'daily'}-{day}"
+    if not evening and now.hour not in REPORT_HOURS or done in recent_replies:
         return True
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
     sent = {row[0] for row in ledger.chats()}
-    view, complete = project(ledger.read(), normalize_name), True
-    report = report_text(ledger, view)
-    messages = [(f"daily-{day}-{phone[-4:]}", phone, "التقرير اليومي", report) for phone in REPORT_PHONES]
-    tasks = daily_tasks(view, designer_names(ledger.workers(), normalize_name), day, normalize_name)
-    messages += [(f"tasks-{day}-{phone[-4:]}", phone, "متابعة الطلبات", text) for phone, text in tasks.items()]
+    entries = ledger.read()
+    view, complete = project(entries, normalize_name), True
+    if evening:
+        report = evening_text(ledger, entries, view)
+        messages = [(f"{done}-{phone[-4:]}", phone, "ملخص اليوم", report) for phone in EVENING_PHONES]
+    else:
+        report = report_text(ledger, view)
+        messages = [(f"{done}-{phone[-4:]}", phone, "التقرير اليومي", report) for phone in REPORT_PHONES]
+        tasks = daily_tasks(view, designer_names(ledger.workers(), normalize_name), day, normalize_name)
+        messages += [(f"tasks-{day}-{phone[-4:]}", phone, "متابعة الطلبات", text) for phone, text in tasks.items()]
     for key, phone, title, text in messages:
         if key in sent or key in recent_replies:
             continue
@@ -556,7 +576,7 @@ def send_daily_report(api_key, account_id):
         remember(key, text)
         ledger.append_chat([key, f"{now:%Y-%m-%d %H:%M}", phone, title, text])
     if complete:
-        remember(f"daily-{day}", "")
+        remember(done, "")
     return complete
 
 
@@ -601,7 +621,7 @@ def quick_reply(message, event_key, sender):
             return None
         if not opening and command[5] and not known:
             return None
-    fixed = (query in REPORT_REQUESTS or about_order or command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
+    fixed = (query in REPORT_REQUESTS | EVENING_REQUESTS or about_order or command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
              or query in PAY_LIST_REQUESTS or query in OPEN_JOBS_REQUESTS
              or JOB_REQUEST.fullmatch(query) or re.match(r"سعر\s", query)
              or BALANCE_QUESTION.fullmatch(query) or query in {"المقبوضات", "الشيكات المستلمة"})
