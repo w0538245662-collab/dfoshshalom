@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from html import escape
 from urllib.parse import quote
 
-from ledger import CANCELLED, DELIVERED, describe, former_customers, is_open, order_number, order_work
+from ledger import CANCELLED, DELIVERED, describe, former_customers, is_open, order_number, order_work, task_parts
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -227,6 +227,7 @@ class Site:
         self.csrf, self.normalize, self.nonce, self.flash = csrf, normalize, nonce, flash
         self.former = former_customers(entries, normalize)
         self.me = ""  # the phone of the person signed in
+        self.crew = False  # a worker who makes and installs signs: only the orders handed to them, and no new ones
 
     def warning(self, job):
         """What to confirm before "ready", which tells the customer unless they are from before these messages."""
@@ -242,7 +243,7 @@ class Site:
         return self.manager or self.view["statuses"][job.key] != "تصميم"
 
     def page(self, title, body, current=""):
-        links = [("/site", "الطلبات"), ("/site/new", "طلب جديد"),
+        links = [("/site", "الطلبات")] + ([] if self.crew else [("/site/new", "طلب جديد")]) + [
                  ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
         nav = "".join(f'<a href="{path}"{" aria-current=page" if path == current else ""}>{name}</a>' for path, name in links)
         me = escape(self.staff.get(self.me, ""))
@@ -255,16 +256,35 @@ class Site:
                 f'<input type="hidden" name="op" value="{secrets.token_hex(8)}">{inner}</form>')
 
     def due(self, job):
-        if self.view["statuses"][job.key] == DELIVERED:
-            return ""
-        if not job.due:
+        return "" if self.view["statuses"][job.key] == DELIVERED else self.when(job.due)
+
+    def when(self, due):
+        if not due:
             return "<span>بلا موعد</span>"
         tomorrow = (date.fromisoformat(self.today) + timedelta(days=1)).isoformat()
-        if job.due < self.today:
-            return f'<span class="late">متأخر منذ {day_text(job.due)}</span>'
-        if job.due <= tomorrow:
-            return f'<span class="soon">التسليم {"اليوم" if job.due == self.today else "غدًا"}</span>'
-        return f"<span>التسليم {day_text(job.due)}</span>"
+        if due < self.today:
+            return f'<span class="late">متأخر منذ {day_text(due)}</span>'
+        if due <= tomorrow:
+            return f'<span class="soon">التسليم {"اليوم" if due == self.today else "غدًا"}</span>'
+        return f"<span>التسليم {day_text(due)}</span>"
+
+    def tasks(self):
+        """The shop's own open work, by date: all of it for a manager, for others what names them."""
+        me = self.normalize(self.staff.get(self.me, ""))
+        return sorted(((number, task) for number, task in self.view["tasks"].items()
+                       if self.manager or me and me in self.normalize(task_parts(task)[1])),
+                      key=lambda item: (item[1].due or "9999", item[0]))
+
+    def task_section(self, tasks):
+        cards = "".join(
+            f'<div class="card"><b>شغل {number}</b><div>{escape(task_parts(task)[1])}</div><div class="facts">{self.when(task.due)}</div><div class="go">'
+            + self.form("/site/task", f'<button name="done" value="{number}" data-confirm="شغل {number}: خلص؟">خلص</button>') + "</div></div>"
+            for number, task in tasks)
+        add = "<details><summary>إضافة شغل للمطبعة، بدون زبون</summary><div class=box>" + self.form("/site/task", (
+            '<label>ما هو الشغل؟ اكتب معه اسم المسؤول عنه<input name="text" required maxlength="280"></label>'
+            '<div class="row"><label>الموعد، إن وُجد<input type="date" name="due"></label><button>إضافة</button></div>')) + "</div></details>"
+        return (f'<h2 id="tasks">شغل المطبعة <span>({len(tasks)})</span></h2><div class="grid">{cards}</div>' if tasks else "") + (
+            add if self.manager else "")
 
     def payment(self, job):
         """Whether the customer paid, and when the rest is expected."""
@@ -317,7 +337,10 @@ class Site:
     def board(self):
         jobs = [job for job in self.view["jobs"] if is_open(job, self.view) and self.visible(job)]
         jobs.sort(key=lambda job: (job.due or "9999", order_number(job) or 0))
-        parts, tiles = [], []
+        tasks = self.tasks()
+        parts, tiles = [self.task_section(tasks)], []
+        if tasks:
+            tiles.append(f'<a href="#tasks" style="background:#4a5568"><strong>{len(tasks)}</strong>شغل المطبعة</a>')
         stages = [*STAGES, *sorted({self.view["statuses"][job.key] for job in jobs} - set(STAGES))]
         for index, stage in enumerate(stages):
             chosen = [job for job in jobs if self.view["statuses"][job.key] == stage]
@@ -327,8 +350,8 @@ class Site:
                              f"<strong>{len(chosen)}</strong>{escape(name)}</a>")
                 parts.append(f'<h2 id="s{index}">{escape(TITLES.get(stage, stage))} <span>({len(chosen)})</span></h2>'
                              f'<div class="grid">{"".join(map(self.card, chosen))}</div>')
-        if not jobs:
-            parts.append('<p class="empty">لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا.</p>')
+        if not jobs and not tasks:
+            parts.append(f'<p class="empty">{"لا يوجد شغل عندك الآن." if self.crew else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>')
         head = f'<h1>الطلبات الجارية: {len(jobs)}</h1><nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
         return self.page("الطلبات الجارية", head + "".join(parts), "/site")
 
@@ -360,6 +383,10 @@ class Site:
                 + (f' data-confirm="{self.warning(job)}"' if name == "جاهز" else "") + f">{self.button(stage, name)}</button>"
                 for index, name in enumerate(self.following(job)))
             parts.append(f'<div class="box"><h2>المرحلة التالية</h2>{self.form(path, f'<div class="row big">{buttons}</div>')}</div>')
+        if opened and due and money and stage == "تركيب":
+            parts.append('<div class="box"><h2>انتهى التركيب ودفع الزبون؟</h2>' + self.form(path, (
+                f'<div class="row big"><button name="close" value="1" data-confirm="تم التركيب، واستلمت كل الباقي {due:,} ₪. إغلاق الطلب {number}؟">'
+                f"انتهى التركيب ودُفع الباقي {due:,} ₪، أغلق الطلب</button></div>")) + "</div>")
         if opened and due and money:
             parts.append('<div class="box"><h2>دفع الزبون</h2>' + self.form(path, (
                 f'<div class="row"><label>المبلغ بالشيكل<input name="pay" inputmode="numeric" required value="{due}"></label>'
@@ -453,7 +480,7 @@ class Site:
         talk = "".join(f'<p class="me">{escape(asked)}</p><p class="shop">{escape(reply)}</p>' for asked, reply in rows)
         if busy:
             talk = '<p class="shop">تُجاب رسالة أخرى الآن. حدّث الصفحة بعد لحظات لترى المحادثة.</p>'
-        hint = "اكتب أمرًا أو سؤالًا أو تحديثًا…" if self.manager else "اكتب مثلًا: طلب 5 جاهز"
+        hint = "اكتب أمرًا أو سؤالًا أو تحديثًا…" if self.manager else f"اكتب مثلًا: طلب 5 {'خلص' if self.crew else 'جاهز'}"
         about = ('<p class="empty">اكتب بحرية وسيُنفَّذ فورًا، مثل: «أحمد دفع 500 كاش»، «طلب 3 خلصت الطباعة»، '
                  "«ابعث لعماد أن القارمة جاهزة».</p>" if self.manager else "")
         tips = "".join(f'<button type="button" class="plain" data-say="{text}">{text}</button>'

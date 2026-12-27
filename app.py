@@ -20,9 +20,9 @@ import board
 from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (CANCELLED, ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, former_customers, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project)
-from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
+from orders import (ALLOWED_SENDERS, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, find_order, is_order_command, is_task_command,
-                    notices, order_reply, pending, responsible, staff_phones,
+                    notices, order_reply, own_order, pending, responsible, staff_phones,
                     WORK_REQUESTS, task_reply, work_lines)
 from report import (EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, daily_report, evening_report,
                     orders_page)
@@ -480,6 +480,30 @@ def designer_create(text, ledger, view, event_key, sender, today):
     return describe(saved, project(ledger.read(), normalize_name)["results"][event_key])
 
 
+def crew_answer(query, done, acting, ledger, view, staff, designers, event_key, sender, today):
+    """Answer a worker who makes and installs signs, only about the orders handed to them."""
+    saved = next((entry for entry in ledger.read() if entry.key == event_key), None)
+    if done and not STATUS.fullmatch(query):  # "order 5 is finished"
+        match = DESIGN_DONE.fullmatch(query)
+        number = saved.detail.split(" | ")[1] if saved else match[1] or match[2]
+        if not number:
+            job, question = own_order(ledger, view, sender, normalize_name, lambda job: pending(job, view))
+            if job is None:
+                return question + "طلب 5 خلص"
+            number = order_number(job)
+        query, acting = f"طلب {number} {'جاهز' if 'جاهز' in query else 'تم التركيب'}", True
+    named = re.search(ORDER_IN_TEXT, query) if acting else DESIGNER_QUESTION.fullmatch(query)
+    job = find_order(view, named[1]) if named else None
+    if named and not saved and (job is None or responsible(job, view, staff, designers, normalize_name)[0] != sender):
+        return "هذا الطلب ليس عندك الآن."
+    if not acting:
+        return designer_reply(query, view, normalize_name)
+    moving = STATUS.fullmatch(query)
+    if moving and STATUS_WORDS[moving[2]] == CANCELLED:
+        return "إلغاء الطلب عند المسؤولين فقط."
+    return designer_order(query, ledger, view, event_key, sender, today, normalize_name)
+
+
 def designer_answer(message, event_key, sender):
     """Answer the designer about one order or take "ready"; None for anyone or anything else."""
     text, spreadsheet_id = message.get("text"), os.environ.get("PRINT_LEDGER_SHEET_ID")
@@ -496,17 +520,23 @@ def designer_answer(message, event_key, sender):
         return None  # other people's messages do not touch the sheet
     ledger = sheet_ledger(spreadsheet_id)
     view = project(ledger.read(), normalize_name)
-    if sender not in {view["phones"].get(normalize_name(name)) for name in designer_names(ledger.workers(), normalize_name)}:
+    designers = designer_names(ledger.workers(), normalize_name)
+    staff = staff_phones(view, designers, normalize_name)
+    if sender not in staff.values():
         return None
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     if asking_site:
         return site_link(sender)
+    if sender not in {view["phones"].get(normalize_name(name)) for name in designers}:
+        if creating:
+            return "فتح الطلبات وتسجيل الزبائن عند المسؤولين والمصمم فقط."
+        return crew_answer(query, done, order or moving, ledger, view, staff, designers, event_key, sender, today)
     if creating:
         return designer_create(text, ledger, view, event_key, sender, today)
     if moving:  # an order handed to the designer after the design is theirs to move on, up to the payment
-        job, designers = find_order(view, moving[1]), designer_names(ledger.workers(), normalize_name)
+        job = find_order(view, moving[1])
         if (job and view["statuses"][job.key] != "تصميم" and STATUS_WORDS[moving[2]] != CANCELLED and responsible(
-                job, view, staff_phones(view, designers, normalize_name), designers, normalize_name)[0] == sender):
+                job, view, staff, designers, normalize_name)[0] == sender):
             return designer_order(query, ledger, view, event_key, sender, today, normalize_name)
         if not done:
             return None
@@ -583,9 +613,11 @@ def evening_text(ledger, entries, view):
                           lambda source: person_name(source, staff))[:4000]
 
 
-def designer_phones(entries, workers):
-    view = project(entries, normalize_name)
-    phones = {view["phones"].get(normalize_name(name)) for name in designer_names(workers, normalize_name)}
+def linked_phones(entries, workers, crew=True):
+    """The numbers with a site link of their own: the designer, and the workers unless crew is off."""
+    view, designers = project(entries, normalize_name), designer_names(workers, normalize_name)
+    phones = (set(staff_phones(view, designers, normalize_name).values()) if crew else
+              {view["phones"].get(normalize_name(name)) for name in designers})
     return sorted(phones - {None} - ALLOWED_SENDERS)
 
 
@@ -624,7 +656,7 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
     designers = designer_names(workers, normalize_name)
     staff = staff_phones(view, designers, normalize_name)
     manager = phone in ALLOWED_SENDERS
-    if not manager and phone not in {view["phones"].get(normalize_name(name)) for name in designers}:
+    if not manager and phone not in staff.values():
         return None
     names = {}
     for name, number in staff.items():
@@ -637,6 +669,7 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
                       lambda source: person_name(source, staff), names, datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat(),
                       csrf, normalize_name, nonce, flash)
     site.me = phone
+    site.crew = not manager and phone not in {view["phones"].get(normalize_name(name)) for name in designers}
     return site
 
 
@@ -658,6 +691,8 @@ def site_order_change(site, job, form, event_key, phone):
         command = f"تسليم {form['due']}"
     elif re.fullmatch(r"\d{4}-\d\d-\d\d", form.get("promise", "")) and site.money(job):
         command = f"موعد {form['promise']}"
+    elif form.get("close") and site.money(job):
+        command = "مغلق"
     elif form.get("handler") in site.staff.values():
         command = f"متابعة {form['handler']}"
     else:
@@ -677,7 +712,7 @@ def site_chat(site, form, event_key, phone):
     if normalize_name(message["text"]) in SITE_REQUESTS:
         return "أنت في الموقع الآن.", False
     if not site.manager:
-        return designer_answer(message, event_key, phone) or "لم أفهم. اكتب مثلًا: طلب 5 جاهز", False
+        return designer_answer(message, event_key, phone) or f"لم أفهم. اكتب مثلًا: طلب 5 {'خلص' if site.crew else 'جاهز'}", False
     reply = quick_reply(message, event_key, phone) or assistant_reply(message, event_key, phone)
     if reply is None:
         reply, balances = ledger_reply(message, event_key, phone)
@@ -692,6 +727,8 @@ def site_chat(site, form, event_key, phone):
 
 
 def site_new_order(site, form, event_key, phone):
+    if site.crew:
+        raise ValueError("فتح الطلبات عند المسؤولين والمصمم فقط.")
     if form.get("kind") not in board.KINDS:
         raise ValueError("اختر نوع العمل.")
     fields = {name: " ".join(form.get(name, "").replace("|", "/").split()) for name in ("name", "work", "price", "deposit", "due", "phone")}
@@ -707,6 +744,18 @@ def site_new_order(site, form, event_key, phone):
     return designer_create(text, ledger, site.view, event_key, phone, site.today)
 
 
+def site_task(site, form, event_key, phone):
+    """Add the shop's own work to the list, or take finished work off it, as the WhatsApp wording does."""
+    if re.fullmatch(r"\d{1,6}", form.get("done", "")) and int(form["done"]) in dict(site.tasks()):
+        text = f"خلص شغل {form['done']}"
+    elif form.get("text") and site.manager:
+        due = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)", form.get("due", ""))
+        text = f"شغل: {' '.join(form['text'].split())}" + (f" {due[3]}/{due[2]}/{due[1]}" if due else "")
+    else:
+        raise ValueError("هذا الشغل ليس في القائمة الآن.")
+    return task_reply(text, normalize_name(text), sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]), event_key, phone, site.today, normalize_name)
+
+
 def site_change(phone, csrf, page, number, form):
     """Apply one submitted form. Returns (saved, text, order number, site) for the next page."""
     # Sending the same form twice gives the same key, so nothing is recorded twice.
@@ -720,6 +769,8 @@ def site_change(phone, csrf, page, number, form):
         try:
             if page == "chat":
                 reply, shown = site_chat(site, form, event_key, phone)
+            elif page == "task":
+                reply = site_task(site, form, event_key, phone)
             else:
                 reply = (site_order_change if job else site_new_order)(site, *([job] if job else []), form, event_key, phone)
         except ValueError as error:
@@ -785,7 +836,7 @@ def send_daily_report(api_key, account_id):
         messages += [(f"tasks-{day}-{phone[-4:]}", phone, "متابعة الطلبات", text) for phone, text in tasks.items()]
     # Once ever, apart from the reports, which people may forward.
     messages += [(f"site-short-{phone[-4:]}", phone, "رابط الموقع", site_link(phone))
-                 for phone in (*EVENING_PHONES, *designer_phones(entries, ledger.workers()))]
+                 for phone in (*EVENING_PHONES, *linked_phones(entries, ledger.workers()))]
     for key, phone, title, text in messages:
         if key in sent or key in recent_replies:
             continue
@@ -1014,17 +1065,17 @@ class Handler(BaseHTTPRequestHandler):
         def matches(phone=""):
             return hmac.compare_digest(code.encode(), board.short_code(secret, phone).encode())
 
-        names, designers = {}, []
+        names, designers, linked = {}, [], []
         if secret and re.fullmatch("[a-z0-9]{8}", code) and "+" + who not in ALLOWED_SENDERS:
             try:
                 names = open_site(EVENING_PHONES[0], nonce, "").staff
-                designers = designer_phones(*site_snapshot)
+                designers, linked = linked_phones(*site_snapshot, crew=False), linked_phones(*site_snapshot)
             except LedgerUnavailable:
                 pass
         if secret and matches():
             allowed = "+" + who in ALLOWED_SENDERS or "+" + who in designers
         else:
-            who = next((phone[1:] for phone in designers if matches(phone)), "")
+            who = next((phone[1:] for phone in linked if matches(phone)), "")
             allowed = bool(who)
             if not allowed:
                 self.site_page(board.login_page(nonce, wrong=True), nonce, 403)
@@ -1077,7 +1128,7 @@ class Handler(BaseHTTPRequestHandler):
         job = site.order(int(number[1])) if number else None
         if job:
             html = site.order_page(job)
-        elif url.path in {"/site/new", "/site/customer"}:  # the second is the old address
+        elif url.path in {"/site/new", "/site/customer"} and not site.crew:  # the second is the old address
             html = site.new_page()
         elif url.path == "/site/chat":
             rows, busy = [], False
@@ -1125,7 +1176,9 @@ class Handler(BaseHTTPRequestHandler):
         number = re.fullmatch(r"/site/order/([0-9]{1,6})", self.path)
         page = self.path.removeprefix("/site/")
         back = form.pop("back", None)
-        if not number and page not in {"new", "chat"}:
+        if page == "task":
+            back = "1"
+        if not number and page not in {"new", "chat", "task"}:
             self.send_error(404)
             return
         try:

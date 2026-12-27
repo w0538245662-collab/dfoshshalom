@@ -75,11 +75,10 @@ def designer_names(workers, normalize):
 
 
 def staff_phones(view, designers, normalize):
-    """Name -> number for the people an order can be given to; a second name on a number is a nickname."""
+    """Name -> number for the people an order can be given to: the managers, the designer, and any worker whose number
+    is registered. Numbers are only registered for these and for customers. A second name on a number is a nickname."""
     names = {normalize(name) for name in designers}
-    numbers = ALLOWED_SENDERS | {view["phones"].get(name) for name in names}
-    return {key: phone for key, phone in view["phones"].items()
-            if key in names or phone in numbers and key not in view["balances"]}
+    return {key: phone for key, phone in view["phones"].items() if key in names or key not in view["balances"]}
 
 
 def find_staff(person, staff):
@@ -87,6 +86,10 @@ def find_staff(person, staff):
     spellings |= {name[1:] for name in spellings if name[0] in "لל"}
     wanted = {skeleton(name) for name in spellings}
     phones = {phone for name, phone in staff.items() if skeleton(name) in wanted}
+    if not phones:  # the first name alone, when only one person has it
+        words = [set(map(skeleton, name.split())) for name in spellings]
+        phones = {phone for name, phone in staff.items() if any(
+            part and "" not in part and part <= set(map(skeleton, name.split())) for part in words)}
     # A nickname leads to the name registered first for that number.
     return next(name for name, phone in staff.items() if phone in phones) if len(phones) == 1 else None
 
@@ -415,8 +418,8 @@ def notices(entries, view, designers, normalize, known=None, former=frozenset())
                         f"{customer_phone(job, view, normalize)}\nالشغل: {order_work(job)}\nالمرحلة: {stage}"
                         + (f"\nموعد التسليم: {job.due}" if job.due else "")
                         + (f"\nعند الانتهاء من التصميم اكتب: طلب {number} جاهز" if stage == "تصميم" else
-                           f"\nالباقي للدفع: {view['dues'][job.key]:,} ₪\nيبقى الطلب عندك حتى يُدفع كل المبلغ. "
-                           f"عندها اكتب: طلب {number} مغلق"))
+                           f"\nالباقي للدفع: {view['dues'][job.key]:,} ₪\nعند انتهاء التركيب أو التسليم اكتب: طلب {number} تم التركيب"
+                           f"\nيبقى الطلب عندك حتى يُدفع كل المبلغ. عندها اكتب: طلب {number} مغلق"))
                 result.append((entry, phone, text, f"المسؤول {person}"))
         if entry.kind == "order":
             text = (f"مطبعة السلام — طلب جديد للتصميم\nطلب رقم {order_number(entry)}\nالزبون: {entry.name}\n"
