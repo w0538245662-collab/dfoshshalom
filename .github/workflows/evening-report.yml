@@ -1,0 +1,19 @@
+name: Evening summary
+# Starts early because GitHub may start late, then waits for 18:00 in Israel (summer and winter).
+# The later runs are a fallback; the service itself never sends the same summary twice.
+on:
+  schedule:
+    - cron: "35 14 * * *"
+    - cron: "40 15 * * *"
+    - cron: "40 16 * * *"
+    - cron: "40 17 * * *"
+permissions: {}
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - run: |
+          wait=$(( $(TZ=Asia/Jerusalem date -d 18:00 +%s) + 5 - $(date +%s) ))
+          if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+      - run: curl --fail --silent --show-error --max-time 120 --retry 4 --retry-delay 20 --retry-all-errors -X POST https://dfoshshalom.onrender.com/daily
