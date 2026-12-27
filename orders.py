@@ -4,7 +4,7 @@ import re
 from datetime import date, timedelta
 
 from ledger import (CANCELLED, DELIVERED, JOB_STATUSES, ORDER_RECEIPT, Entry, describe, is_open, job_line, order_label,
-                    order_number, order_work, parse_amount, parse_due, project)
+                    order_number, order_work, parse_amount, parse_due, project, task_parts)
 
 # The people who run the shop; anyone else is a customer or a worker.
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
@@ -241,6 +241,92 @@ def is_order_command(text, query):
     if text.strip().endswith(("؟", "?")) and not (CARD.fullmatch(query) or query in LISTS):
         return False
     return query in LISTS or any(pattern.fullmatch(query) for pattern in FIXED)
+
+
+WORK_REQUESTS = {"قائمة الشغل", "الشغل المطلوب", "كل الشغل", "كل الشغل المطلوب", "جدول العمل", "جدول الشغل", "قائمة العمل",
+                 "شغل اليوم", "المهام", "قائمة المهام"}
+TASK_ADD = re.compile(r"\s*(?:شغل|مهمة|مهام)\s*:\s*(\S.*)", re.DOTALL)
+TASK_DATE = re.compile(r"(.+?)\s+(?:تسليم\s+|موعد\s+)?(\d{1,2}[/.]\d{1,2}[/.]\d{4})")
+NUMBERS = r"(\d{1,5}(?:\s*[,،و]\s*\d{1,5})*)"
+FINISHED = r"(?:خلص|خلصنا|خلصت|خلصان|انتهي|تم|جاهز)"
+TASK_DONE = re.compile(rf"{FINISHED}\s+شغل\s+{NUMBERS}|شغل\s+{NUMBERS}\s+{FINISHED}")
+
+
+def is_task_command(text, query):
+    return query in WORK_REQUESTS or not text.strip().endswith(("؟", "?")) and bool(
+        TASK_ADD.fullmatch(text) or TASK_DONE.fullmatch(query))
+
+
+def new_task(key, day, text, due, sender, taken):
+    """The next free number counts finished tasks too, so a number always means the same work."""
+    return Entry(key, day, "task", "شغل", 0, f"{max(taken, default=0) + 1} | {text}", due, sender)
+
+
+def task_numbers(entries):
+    return [task_parts(entry)[0] for entry in entries if entry.kind == "task"]
+
+
+def task_reply(text, query, ledger, event_key, sender, today, normalize):
+    """Add work without an order to the list, one per line, or take finished work off it."""
+    entries = ledger.read()
+    view = project(entries, normalize)
+    lines = []
+    if event_key not in view["results"]:
+        rows = []
+        adding, done = TASK_ADD.fullmatch(text), TASK_DONE.fullmatch(query)
+        if adding:
+            taken = task_numbers(entries)
+            known = {normalize(task_parts(task)[1]): number for number, task in view["tasks"].items()}
+            for line in adding[1].splitlines()[:20]:
+                line = " ".join(re.sub(r"^[\s•*-]*(?:\d{1,2}[.)]\s+)?", "", line).split())
+                if not line:
+                    continue
+                dated = TASK_DATE.fullmatch(line)
+                try:
+                    line, due = (dated[1], parse_due(dated[2])) if dated else (line, "")
+                except ValueError as error:
+                    return str(error)
+                if len(line) > 300:
+                    return "النص طويل. اكتب كل شغل في سطر قصير."
+                if normalize(line) in known:
+                    lines.append(f"موجود في القائمة من قبل — شغل {known[normalize(line)]}: {line}")
+                    continue
+                rows.append(new_task(event_key + (f"+{len(rows)}" if rows else ""), today, line, due, sender, taken))
+                taken.append(task_parts(rows[-1])[0])
+                known[normalize(line)] = taken[-1]
+        else:
+            for number in dict.fromkeys(map(int, re.findall(r"\d+", done[1] or done[2]))):
+                if number in view["tasks"]:
+                    rows.append(Entry(event_key + (f"+{len(rows)}" if rows else ""), today, "task_done", "شغل", 0,
+                                      view["tasks"][number].detail, "", sender))
+                else:
+                    lines.append(f"لا يوجد في القائمة شغل مفتوح برقم {number}.")
+        if rows:
+            ledger.append(*rows)
+            entries = ledger.read()
+    saved = [describe(entry, (entry.name, 0, 0, "")) for entry in entries
+             if entry.key == event_key or entry.key.startswith(event_key + "+")]
+    return "\n".join(saved + lines)
+
+
+def work_lines(view, today, who):
+    """All the work still to do: orders and tasks together, by date."""
+    tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
+
+    def when(due):
+        if not due:
+            return ""
+        return f" — موعده {due}" + (" (متأخر)" if due < today else {today: " (اليوم)", tomorrow: " (غدًا)"}.get(due, ""))
+
+    def short(text):
+        return text if len(text) <= 90 else text[:89] + "…"
+
+    rows = [(job.due or "9999", 0, order_number(job) or 0,
+             f"• {short(order_label(job))} — {job.name} — {view['statuses'][job.key]} — عند {who(job)}{when(job.due)}")
+            for job in view["jobs"] if pending(job, view)]
+    rows += [(task.due or "9999", 1, number, f"• شغل {number}: {short(task_parts(task)[1])}{when(task.due)}")
+             for number, task in view["tasks"].items()]
+    return [line for *_, line in sorted(rows)]
 
 
 DESIGN_DONE = re.compile(r"(?:(?:طلب|تصميم)\s+)?(?:رقم\s+)?(\d{1,5})?\s*(?:التصميم\s+)?(?:جاهز|خلص|خلصت|خلصته)"

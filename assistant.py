@@ -10,9 +10,9 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import (JOB_STATUSES, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project)
-from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, pending, refusal, staff_phones,
-                    transfer_entry)
+from ledger import (JOB_STATUSES, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, task_parts)
+from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, pending, new_task, refusal, staff_phones,
+                    task_numbers, transfer_entry)
 
 MODEL = "claude-opus-5-6"
 MAX_TURNS = 6
@@ -23,7 +23,7 @@ CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "order"}
 KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
-    "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
+    "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -40,6 +40,7 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - السؤال ليس معلومة للحفظ. «فلان دفع 100؟» سؤال، و«فلان دفع 100» معلومة.
 - save_record للزبائن والديون والمقبوضات والشيكات المستلمة والأسعار. open_order لفتح بطاقة طلب شغل جديد. add_product لصنف جديد في المنيو. set_job_status لنقل الطلب بين المراحل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. set_payment_date لموعد وعد به زبون عليه دين، مع سبب التأخير إن ذُكر. save_note لأي معلومة أخرى مفيدة، مثل توضيح أن اسمين لجهة واحدة.
 - كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
+- شغل مطلوب ليس طلبًا مدفوعًا لزبون، مثل تصليح أو تعديل لشغل سابق أو شغل للمطبعة نفسها، أضفه إلى قائمة الشغل بـ add_task، كل شغل وحده، ولا تحفظه كملاحظة. اذكر في الوصف الزبون ومن سيعمله إن ذُكرا. يظهر كل صباح في التقرير حتى ينتهي، وعندها finish_task. قائمة الشغل تعني الطلبات المفتوحة وهذا الشغل معًا.
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده، ويرسل للزبون الجديد مع أول طلب ترحيبًا بأن العمل بدأ إذا كان رقمه مسجّلًا، فلا ترسل ذلك بنفسك. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز والمبلغ المتفق عليه. الزبائن المسجّلون قبل 27/12/2026 لا تصلهم رسائل تلقائية. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
 - مراحل الطلب: تصميم (عند المصمم)، ثم طباعة، أو تحضير إذا كان الشغل قارمة أو يحتاج تجهيزًا، ثم تركيب (بانتظار التركيب عند الزبون)، ثم تم التسليم (ومنه تم التركيب). «تنفيذ» عند العمال بدون تحديد طباعة أو تحضير. «جاهز» فقط لشغل يستلمه الزبون بنفسه. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة.
 - كل طلب يتابعه شخص حتى يُدفع كل المبلغ. لتحويله إلى شخص آخر transfer_order، ولتغيير موعد التسليم set_delivery_date. «الطلب مغلق» تعني أنه سُلّم ودُفع كاملًا: سجّل الباقي كمقبوض عليه ثم «تم التسليم». وإذا دفع الزبون كل الباقي وكان الطلب بعد مرحلة التصميم فسجّل المقبوض ثم «تم التسليم» أيضًا.
@@ -135,6 +136,13 @@ TOOLS = [
     tool("send_message", "يرسل رسالة واتساب من رقم المطبعة إلى زبون أو عامل أو مسؤول رقمه مسجّل.", {
         "name": {**TEXT, "description": "اسم المستلم كما هو مسجّل"},
         "text": {**TEXT, "description": "نص الرسالة كما ستصل إلى المستلم"},
+    }),
+    tool("add_task", "يضيف شغلًا بلا طلب إلى قائمة الشغل اليومية: تصليح، تعديل، أو شغل للمطبعة نفسها.", {
+        "text": {**TEXT, "description": "وصف الشغل باختصار، مع اسم الزبون ومن سيعمله إن ذُكرا"},
+        "due": {**TEXT, "description": "الموعد YYYY-MM-DD، أو نص فارغ"},
+    }),
+    tool("finish_task", "ينهي شغلًا من قائمة الشغل بلا طلب.", {
+        "number": {"type": "integer", "description": "رقم الشغل في القائمة، وليس رقم الطلب"},
     }),
     tool("save_note", "يحفظ معلومة عامة لا تناسب الأدوات الأخرى.", {
         "subject": {**TEXT, "description": "الاسم أو الموضوع باختصار"},
@@ -477,6 +485,29 @@ class Session:
             raise ValueError("تعذّر إرسال الرسالة الآن. لم تُرسل.")
         return self.write(entry)
 
+    def add_task(self, text, due):
+        text, due = clean(text, 2, 300, "وصف الشغل"), self.due_date(due)
+        entries = self.ledger.read()
+        view = project(entries, self.normalize)
+        key = self.key("task", self.normalize(text), due)
+        saved = next((entry for entry in entries if entry.key == key), None)
+        if saved:
+            return self.confirm(describe(saved, view["results"][key]))
+        for number, task in view["tasks"].items():
+            if self.normalize(task_parts(task)[1]) == self.normalize(text):
+                raise ValueError(f"موجود في القائمة برقم {number}. لم يُضف مرة ثانية.")
+        return self.write(new_task(key, self.day, text, due, self.sender, task_numbers(entries)))
+
+    def finish_task(self, number):
+        view = project(self.ledger.read(), self.normalize)
+        key = self.key("task_done", number)
+        task = view["tasks"].get(number)
+        if key in view["results"]:
+            return self.confirm(f"شغل {number} خلص.")
+        if task is None:
+            raise ValueError(f"لا يوجد شغل مفتوح برقم {number} في القائمة. لم يتغير شيء.")
+        return self.write(Entry(key, self.day, "task_done", task.name, 0, task.detail, "", self.sender))
+
     def save_note(self, subject, text):
         subject = clean(subject, 2, 120, "الموضوع")
         text = clean(text, 2, 1000, "الملاحظة")
@@ -493,7 +524,8 @@ class Session:
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
                     "update_stock": self.update_stock,
                     "add_product": self.add_product, "save_note": self.save_note,
-                    "send_message": self.send_message}
+                    "send_message": self.send_message,
+                    "add_task": self.add_task, "finish_task": self.finish_task}
         try:
             content, failed = handlers[block.name](**block.input), False
         except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -522,6 +554,8 @@ def snapshot(ledger, entries, view, now, payables):
              entry.detail, entry.due) for entry in moves[-RECENT_ENTRIES:]),
         "الطلبات المفتوحة (لم تُسلَّم أو لم تُدفع كاملة):\n"
         + ("\n".join(job_line(job, view) for job in open_jobs(view)) or "لا يوجد"),
+        "قائمة الشغل بلا طلب — الرقم | الوصف | الموعد:\n" + table(
+            (number, task_parts(task)[1], task.due) for number, task in view["tasks"].items()),
         collection_list(view, now.date().isoformat()),
         "المنيو — الصنف | الوحدة | السعر | التوصيل | خيارات التوصيل | التركيب:\n" + table(ledger.menu()),
         "المخزون:\n" + table(ledger.inventory()),

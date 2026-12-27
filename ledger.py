@@ -121,6 +121,12 @@ def order_label(job):
     return f"طلب {number}: {order_work(job)}" if number else job.detail
 
 
+def task_parts(entry):
+    """A task is work without an order: a repair, or the shop's own work. Its detail is "number | text"."""
+    number, _, text = entry.detail.partition(" | ")
+    return int(number), text
+
+
 def former_customers(entries, normalize):
     """Normalized names of customers from before automatic customer messages; they get none."""
     return {normalize(entry.name) for entry in entries if entry.day < CUSTOMER_MESSAGES_FROM and entry.kind in {
@@ -195,6 +201,7 @@ def project(entries, normalize):
     phones = {}  # name key -> latest number, for customers and workers alike
     handlers = {}  # order key -> who follows the order until it is paid
     updates = {}  # order key -> day of the last change
+    tasks = {}  # number -> open task
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
 
     def settle(name_key, balance):
@@ -266,6 +273,10 @@ def project(entries, normalize):
                         history[job.key].append((stage, entry.day))
         if entry.kind == "price":
             prices[key] = entry
+        if entry.kind == "task":
+            tasks[task_parts(entry)[0]] = entry
+        if entry.kind == "task_done":
+            tasks.pop(task_parts(entry)[0], None)
         if entry.kind == "promise":
             promises[key] = entry
             updates.update({job.key: entry.day for job in jobs if normalize(job.name) == key})
@@ -293,7 +304,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, handlers=handlers, updates=updates)
+                phones=phones, handlers=handlers, updates=updates, tasks=tasks)
 
 
 def is_open(job, view):
@@ -361,6 +372,10 @@ def describe(entry, result):
     if entry.kind == "promise":
         return (f"{name} — موعد الدفع: {entry.due}" + (f" — السبب: {entry.detail}" if entry.detail else "")
                 + f". الرصيد المتبقي {balance:,} ₪.")
+    if entry.kind in {"task", "task_done"}:
+        number, text = task_parts(entry)
+        return (f"شغل {number} خلص: {text}" if entry.kind == "task_done" else
+                f"أُضيف إلى قائمة الشغل — شغل {number}: {text}" + (f" — موعده {entry.due}" if entry.due else ""))
     if entry.kind == "note":
         return f"حُفظت ملاحظة: {entry.name} — {entry.detail}"
     return f"سُجّل الزبون {name}."

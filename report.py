@@ -3,8 +3,8 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CANCELLED, DELIVERED, is_open, order_label, order_number, order_work
-from orders import pending
+from ledger import CANCELLED, DELIVERED, is_open, order_label, order_number, order_work, task_parts
+from orders import pending, work_lines
 
 REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
 EVENING_REQUESTS = {"ملخص اليوم", "انجازات اليوم", "شو انجزنا اليوم", "تحديثات اليوم"}
@@ -64,8 +64,6 @@ def daily_report(ledger, view, today, payables, months, who):
     pay = next((i for i, title in enumerate(header) if "الراتب" in str(title)), None)
     pay_day = next((i for i, title in enumerate(header) if "يوم الصرف" in str(title)), None)
     staff = [[str(cell).strip() for cell in row] + [""] * (len(header) - len(row)) for row in rows if row and row[0]]
-    designers = "، ".join(row[0] for row in staff if len(row) > 1 and row[1] == "مصمم")
-    others = "، ".join(row[0] for row in staff if len(row) > 1 and row[1] != "مصمم")
 
     upcoming, unread = supplier_payments(payables, months)
     salaries = {}
@@ -118,7 +116,8 @@ def daily_report(ledger, view, today, payables, months, who):
         actions.append(f"• قبض {sum(view['dues'][job.key] for job in unpaid):,} ₪ عن شغل تم تسليمه")
     if undated:
         actions.append(f"• تحديد موعد دفع لـ{len(undated)} من الزبائن")
-    if not working:
+    work = work_lines(view, now, who)
+    if not work:
         actions.append("• تسجيل الشغل الجاري كطلبات، ليظهر هنا")
 
     money = [f"المقبوض منذ أمس: {received:,} ₪", f"ديون الزبائن: {sum(item[1] for item in debts.values()):,} ₪"] + bank
@@ -130,17 +129,10 @@ def daily_report(ledger, view, today, payables, months, who):
     return "\n\n".join((
         f"صباح الخير. تقرير مطبعة السلام {now}",
         section("المطلوب اليوم", actions),
+        section(f"كل الشغل المطلوب ({len(work)})", work[:25] + ([f"و{len(work) - 25} غيرها. اكتب: قائمة الشغل"] if len(work) > 25 else [])),
         section("تسليم اليوم", jobs(due_today)),
         section("متأخر عن الموعد", jobs(late)),
         section("طلبات جديدة منذ أمس", jobs(new)),
-        section(f"عند المصمم{' ' + designers if designers else ''}",
-                jobs([job for job in working if status[job.key] == "تصميم"])),
-        section(f"عند العمال{' (' + others + ')' if others else ''}",
-                jobs([job for job in working if status[job.key] in {"تنفيذ", "قيد العمل"}])),
-        *(section(title, jobs(chosen)) for title, stage in (("في الطباعة", "طباعة"), ("في التحضير", "تحضير"),
-                                                            ("بانتظار التركيب", "تركيب"))
-          if (chosen := [job for job in working if status[job.key] == stage])),
-        section("جاهز للتسليم", jobs([job for job in working if status[job.key] == "جاهز"])),
         section("متابعة الطلبات حتى الإغلاق", followed[:15]),
         section("اتصالات التحصيل اليوم", calls),
         section("المال", money),
@@ -183,6 +175,11 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
         if recorded.get((job.name, job.detail)):
             moved[-1] += f" — سجّله {recorded[job.name, job.detail]}"
 
+    for entry in saved:
+        if entry.kind == "task_done":
+            by = person(entry.source)
+            moved.append(f"• شغل {task_parts(entry)[0]}: {short(task_parts(entry)[1])} — خلص" + (f" — سجّله {by}" if by else ""))
+
     new = [f"• {short(order_label(job))} — {job.name} — {job.amount:,} ₪"
            for job in view["jobs"] if job.day == now]
     received = money("receipt")
@@ -193,6 +190,8 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind == "promise"]
     updates += [f"• {entry.name}: موعد التسليم {entry.due}" for entry in saved if entry.kind == "reschedule"]
     updates += [f"• {entry.name}: زبون جديد" for entry in saved if entry.kind == "customer"]
+    updates += [f"• شغل {task_parts(entry)[0]}: {short(task_parts(entry)[1])} (أُضيف إلى القائمة)"
+                for entry in saved if entry.kind == "task"]
     updates += [f"• {entry.name}: {short(entry.detail)}" for entry in saved if entry.kind == "note"]
 
     waiting = [job for job in view["jobs"] if is_open(job, view)]
@@ -201,15 +200,17 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
              + (f" — الباقي {dues[job.key]:,} ₪" if dues.get(job.key) else "")
              + ("" if view["updates"].get(job.key, job.day) == now else " — بلا تحديث اليوم")
              for job in waiting]
+    still += [f"• شغل {number}: {short(task_parts(task)[1])}" + (f" — موعده {task.due}" if task.due else "")
+              for number, task in view["tasks"].items()]
     due = [f"• {short(order_label(job))} — {job.name}" for job in waiting
            if job.due == tomorrow and status[job.key] != DELIVERED]
 
     parts = [f"مساء الخير. ملخص مطبعة السلام {now}",
-             section("إنجازات اليوم", limited(moved)),
+             section("إنجازات اليوم", limited(moved, 25)),
              section("طلبات جديدة اليوم", limited(new)),
              section("المقبوض اليوم" + (f": {total:,} ₪" if total else ""), limited(received)),
              section("تحديثات أخرى", limited(updates)),
-             section("ما زال مفتوحًا", limited(still)),
+             section("ما زال مفتوحًا", limited(still, 25)),
              section("تسليم غدًا", limited(due))]
     if not saved:
         parts.append("لم يُسجَّل شيء اليوم. إذا أُنجز شغل أو قُبض مبلغ، اكتبوه هنا.")

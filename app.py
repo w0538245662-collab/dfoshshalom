@@ -21,8 +21,9 @@ from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, former_customers, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project)
 from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS_PATTERN, STATUS_WORDS, card, design_done,
-                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command,
-                    notices, order_reply, pending, responsible, staff_phones)
+                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command, is_task_command,
+                    notices, order_reply, pending, responsible, staff_phones,
+                    WORK_REQUESTS, task_reply, work_lines)
 from report import (EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, daily_report, evening_report,
                     orders_page)
 
@@ -56,7 +57,7 @@ WORKERS_REQUEST = re.compile(
 PAY_REQUEST = re.compile(r"(?:كم\s+)?(?:قبضة|قبضه|راتب|معاش)\s+(.+)")
 PAY_LIST_REQUESTS = {"الرواتب", "رواتب العمال", "كم رواتب العمال", "قائمة الرواتب"}
 OPEN_JOBS_REQUESTS = {"الشغل الجديد", "شغل جديد", "ما هو الشغل الجديد", "شو الشغل الجديد", "ايش الشغل الجديد",
-                      "ما الشغل الجديد", "حالة الشغل", "الشغل المفتوح", "قائمة الشغل",
+                      "ما الشغل الجديد", "حالة الشغل", "الشغل المفتوح",
                       "الطلبات", "الطلبات المفتوحة", "قائمة الطلبات"}
 JOB_REQUEST = re.compile(r"(?:حالة\s+)?(?:شغل|طلبات|طلب)\s+(.+)")
 JOB_STATUS_UPDATE = re.compile(rf"شغل\s+(.+)\s+({STATUS_PATTERN})")
@@ -70,7 +71,7 @@ LEDGER_HELP = (
     "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / طباعة / تحضير / تركيب / جاهز / تم التسليم / ملغي\n"
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
-    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nصفحة الطلبات\nالموقع\n\n"
+    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nقائمة الشغل\nشغل: تصليح أو أي شغل بلا طلب، وكل واحد في سطر\nخلص شغل 3\nصفحة الطلبات\nالموقع\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
     "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
@@ -291,7 +292,8 @@ def ledger_reply(message, event_key, sender):
     if query in PAGE_REQUESTS:
         return ("صفحة الطلبات الجارية:\nhttps://docs.google.com/spreadsheets/d/"
                 f"{os.environ['PRINT_LEDGER_SHEET_ID']}/edit#gid={ORDERS_SHEET_ID}"), None
-    about_order = is_order_command(text, query)
+    about_task = is_task_command(text, query)
+    about_order = about_task or is_order_command(text, query)
     try:
         opening = None if about_order else parse_new_customer(text)
         command = ((*opening, "", "", False, 0) if opening
@@ -339,8 +341,12 @@ def ledger_reply(message, event_key, sender):
         return report_text(ledger, view), None
     if query in EVENING_REQUESTS:
         return evening_text(ledger, ledger_entries, view), None
+    if query in WORK_REQUESTS:
+        return work_text(ledger, view), None
     if about_order:
         today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+        if about_task:
+            return task_reply(text, query, ledger, event_key, sender, today, normalize_name), None
         return order_reply(query, ledger, view, event_key, sender, today, normalize_name), None
     if command:
         kind, name, amount, detail, due, natural_payment, deposit, *phone = command
@@ -547,6 +553,17 @@ def report_text(ledger, view):
     staff = staff_phones(view, designers, normalize_name)
     return daily_report(ledger, view, today, payables, MONTHS,
                         lambda job: responsible(job, view, staff, designers, normalize_name)[1])[:4000]
+
+
+def work_text(ledger, view):
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    designers = designer_names(ledger.workers(), normalize_name)
+    staff = staff_phones(view, designers, normalize_name)
+    lines = work_lines(view, today, lambda job: responsible(job, view, staff, designers, normalize_name)[1])
+    text = f"كل الشغل المطلوب ({len(lines)}):\n" + ("\n".join(lines) or "لا يوجد")
+    if len(text) > 3800:
+        text = text[:3800].rsplit("\n", 1)[0] + "\n… والباقي في صفحة الطلبات"
+    return text + "\n\nللإضافة: شغل: ثم الوصف" + ("\nعند الانتهاء: خلص شغل " + str(next(iter(view["tasks"]))) if view["tasks"] else "")
 
 
 def evening_text(ledger, entries, view):
@@ -802,7 +819,7 @@ def quick_reply(message, event_key, sender):
         return None
     text = message["text"]
     query = normalize_name(text)
-    about_order = is_order_command(text, query)
+    about_order = is_task_command(text, query) or is_order_command(text, query)
     try:
         opening = None if about_order else parse_new_customer(text)
         command = opening or (None if about_order else parse_command(text, normalize_name))

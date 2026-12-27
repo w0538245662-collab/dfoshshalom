@@ -434,7 +434,7 @@ class Site:
         about = ('<p class="empty">اكتب بحرية وسيُنفَّذ فورًا، مثل: «أحمد دفع 500 كاش»، «طلب 3 خلصت الطباعة»، '
                  "«ابعث لعماد أن القارمة جاهزة».</p>" if self.manager else "")
         tips = "".join(f'<button type="button" class="plain" data-say="{text}">{text}</button>'
-                       for text in ("ملخص اليوم", "التقرير اليومي", "الطلبات المفتوحة")) if self.manager else ""
+                       for text in ("ملخص اليوم", "التقرير اليومي", "قائمة الشغل")) if self.manager else ""
         form = self.form("/site/chat", f'<label><textarea name="text" rows="1" maxlength="4000" required '
                          f'aria-label="{hint}" placeholder="{hint}"></textarea></label><button data-wait="جارٍ الرد…">إرسال</button>')
         return self.page("محادثة", f'<h1>محادثة</h1>{about}<div class="chat" aria-live="polite">{talk}</div>'
