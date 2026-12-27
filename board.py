@@ -15,10 +15,11 @@ from urllib.parse import quote
 
 from ledger import CANCELLED, DELIVERED, describe, is_open, order_number, order_work
 
-LOGIN_SECONDS = 15 * 60
+# A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
+LOGIN_SECONDS = 10 * 365 * 24 * 3600
 # The shop's own WhatsApp number, with the word that asks for a login link already typed.
 ASK_LINK = "https://wa.me/972542777732?text=" + quote("الموقع")
-SESSION_SECONDS = 90 * 24 * 3600
+SESSION_SECONDS = 365 * 24 * 3600
 STAGES = ("تصميم", "تنفيذ", "طباعة", "تحضير", "جاهز", "تركيب", DELIVERED)
 NEXT = {
     "تصميم": ("طباعة", "تحضير"),
@@ -119,7 +120,7 @@ LOGIN_SCRIPT = """
 var t=location.hash.slice(1),p=document.getElementById('state');
 if(t){history.replaceState(null,'',location.pathname);p.textContent='جارٍ الدخول…';
 fetch('/site/login',{method:'POST',body:t}).then(function(r){
-  if(r.ok)location.replace('/site');else p.textContent='انتهت صلاحية الرابط. اضغط الزر لتطلب رابطًا جديدًا.';
+  if(r.ok)location.replace('/site');else p.textContent='هذا الرابط لا يعمل. اضغط الزر لتطلب رابطًا جديدًا.';
 }).catch(function(){p.textContent='تعذّر الاتصال. افتح الرابط من واتساب مرة أخرى.'})}
 """
 

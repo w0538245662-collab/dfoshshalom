@@ -567,7 +567,8 @@ def site_link(phone):
     base = os.environ.get("RENDER_EXTERNAL_URL", "https://dfoshshalom.onrender.com")
     token = board.sign(os.environ["WEBHOOK_SECRET"], "login", phone, board.LOGIN_SECONDS)
     return (f"موقع متابعة الطلبات:\n{base}/site#{token}\n"
-            "الرابط لك وحدك، وصالح 15 دقيقة، فلا ترسله لأحد. بعد الدخول يبقى هاتفك متصلًا 90 يومًا.")
+            "هذا رابطك الدائم: اضغط عليه فيفتح الموقع مباشرة، من الهاتف أو الكمبيوتر.\n"
+            "لا ترسله لأحد، فمن يفتحه يدخل باسمك.")
 
 
 def open_site(phone, nonce, csrf, flash=None, locked=False):
@@ -763,6 +764,8 @@ def send_daily_report(api_key, account_id):
         messages = [(f"{done}-{phone[-4:]}", phone, "التقرير اليومي", report) for phone in REPORT_PHONES]
         tasks = daily_tasks(view, designer_names(ledger.workers(), normalize_name), day, normalize_name)
         messages += [(f"tasks-{day}-{phone[-4:]}", phone, "متابعة الطلبات", text) for phone, text in tasks.items()]
+    # Once ever, apart from the reports, which people may forward.
+    messages += [(f"site-link-{phone[-4:]}", phone, "رابط الموقع", site_link(phone)) for phone in EVENING_PHONES]
     for key, phone, title, text in messages:
         if key in sent or key in recent_replies:
             continue
@@ -775,6 +778,8 @@ def send_daily_report(api_key, account_id):
         if not delivered:
             complete = False  # the others still get theirs
             continue
+        if key.startswith("site-link-"):
+            text = "أُرسل الرابط الشخصي."  # the link itself is never stored
         remember(key, text)
         ledger.append_chat([key, f"{now:%Y-%m-%d %H:%M}", phone, title, text])
     if complete:
@@ -996,7 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
             if site.manager and message_lock.acquire(timeout=3):
                 try:
                     rows = [(row[3], row[4]) for row in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).chats()
-                            if row[2] == phone and not row[0].startswith(("daily-", "tasks-", "evening-"))][-15:]
+                            if row[2] == phone and not row[0].startswith(("daily-", "tasks-", "evening-", "site-link-"))][-15:]
                 except LedgerUnavailable:
                     busy = True
                 finally:
