@@ -16,4 +16,4 @@ jobs:
       - run: |
           wait=$(( $(TZ=Asia/Jerusalem date -d 18:00 +%s) + 5 - $(date +%s) ))
           if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
-      - run: curl --fail --silent --show-error --max-time 120 --retry 4 --retry-delay 20 --retry-all-errors -X POST https://dfoshshalom.onrender.com/daily
+      - run: curl --fail --silent --show-error --max-time 120 --retry 12 --retry-delay 30 --retry-all-errors -X POST https://dfoshshalom.onrender.com/daily
