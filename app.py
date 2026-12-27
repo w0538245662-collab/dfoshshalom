@@ -1143,6 +1143,8 @@ class Handler(BaseHTTPRequestHandler):
             elif site.manager:
                 busy = True
             html = site.chat_page(rows, busy)
+        elif url.path == "/site/mine":
+            html = site.board(mine=True)
         elif url.path == "/site/today" and site.manager:
             html = site.today_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,3}", query.get("d", "")) else 0)
         else:
@@ -1177,7 +1179,7 @@ class Handler(BaseHTTPRequestHandler):
         page = self.path.removeprefix("/site/")
         back = form.pop("back", None)
         if page == "task":
-            back = "1"
+            back = back or "1"
         if not number and page not in {"new", "chat", "task"}:
             self.send_error(404)
             return
@@ -1197,7 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
         while len(site_results) > 50:
             site_results.popitem(last=False)
         self.send_response(303)
-        where = "/site/chat" if page == "chat" else f"/site/order/{order}" if order and not back else "/site"
+        where = "/site/chat" if page == "chat" else f"/site/order/{order}" if order and not back else "/site/mine" if back == "mine" else "/site"
         self.send_header("Location", f"{where}?m={shown}" + ("#end" if page == "chat" else ""))
         self.send_header("Content-Length", "0")
         self.end_headers()

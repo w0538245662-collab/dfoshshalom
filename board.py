@@ -109,6 +109,7 @@ details{margin-bottom:12px}
 summary{cursor:pointer;padding:10px 0;color:var(--brand)}
 .flash{border-radius:8px;padding:10px 14px;margin:12px 0;white-space:pre-line;background:#e5f3ec;border:1px solid var(--good)}
 .flash.bad{background:#fdeceb;border-color:var(--late)}
+a.flash{display:block;color:inherit;text-decoration:none;background:#fff4dc;border-color:var(--soon)}
 .log{margin:0;padding-inline-start:20px}.log li{margin-bottom:6px;overflow-wrap:anywhere}
 .empty{color:var(--soft)}
 .me-now{margin-top:28px;font-size:14px}
@@ -128,6 +129,10 @@ if(about){
   kinds.forEach(function(k){k.addEventListener('change',function(){tell();if(other.checked)document.querySelector('textarea[name=work]').focus()})});
   tell();
 }
+try{  // a transfer is news on this device until its order is opened
+  document.querySelectorAll('[data-seen]').forEach(function(x){localStorage.setItem('seen-'+x.dataset.seen,'1')});
+  document.querySelectorAll('[data-new]').forEach(function(x){if(localStorage.getItem('seen-'+x.dataset.new))x.remove()});
+}catch(e){}
 window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
 var talk=document.querySelector('.chat'),say=document.querySelector('form.say');
 function bubble(who,text){var p=document.createElement('p');p.className=who;p.textContent=text;talk.append(p);scrollTo(0,document.body.scrollHeight);return p}
@@ -227,6 +232,7 @@ class Site:
         self.csrf, self.normalize, self.nonce, self.flash = csrf, normalize, nonce, flash
         self.former = former_customers(entries, normalize)
         self.me = ""  # the phone of the person signed in
+        self.back = "1"  # where a button on a card returns to: all orders, or "mine"
         self.crew = False  # a worker who makes and installs signs: only the orders handed to them, and no new ones
 
     def warning(self, job):
@@ -243,7 +249,7 @@ class Site:
         return self.manager or self.view["statuses"][job.key] != "تصميم"
 
     def page(self, title, body, current=""):
-        links = [("/site", "الطلبات")] + ([] if self.crew else [("/site/new", "طلب جديد")]) + [
+        links = [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد")]) + [
                  ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
         nav = "".join(f'<a href="{path}"{" aria-current=page" if path == current else ""}>{name}</a>' for path, name in links)
         me = escape(self.staff.get(self.me, ""))
@@ -268,11 +274,30 @@ class Site:
             return f'<span class="soon">التسليم {"اليوم" if due == self.today else "غدًا"}</span>'
         return f"<span>التسليم {day_text(due)}</span>"
 
-    def tasks(self):
+    def handed(self, job):
+        """The entry with which someone else gave this order to the person signed in, or None."""
+        name = self.view["handlers"].get(job.key)
+        if not name or not self.holds(job) or self.normalize(name) != self.normalize(self.who(job)):
+            return None
+        entry = next(entry for entry in reversed(self.entries) if entry.kind == "handler"
+                     and entry.detail.split(" | ", 2)[2] == job.detail and self.normalize(entry.name) == self.normalize(job.name))
+        return entry if entry.source != self.me else None
+
+    def news(self, jobs):
+        lines = ""
+        for job in jobs:
+            entry = self.handed(job)
+            if entry:
+                lines += (f'<a class="flash" data-new="{escape(entry.key)}" href="/site/order/{order_number(job)}">'
+                          f"<b>تم تحويل طلب إليك</b><br>طلب {order_number(job)} — {escape(job.name)}. "
+                          f"حوّله {escape(self.person(entry.source))} في {day_text(entry.day)}. اضغط لفتحه.</a>")
+        return lines
+
+    def tasks(self, mine=False):
         """The shop's own open work, by date: all of it for a manager, for others what names them."""
         me = self.normalize(self.staff.get(self.me, ""))
         return sorted(((number, task) for number, task in self.view["tasks"].items()
-                       if self.manager or me and me in self.normalize(task_parts(task)[1])),
+                       if self.manager and not mine or me and me in self.normalize(task_parts(task)[1])),
                       key=lambda item: (item[1].due or "9999", item[0]))
 
     def task_section(self, tasks):
@@ -303,7 +328,7 @@ class Site:
         buttons = "".join(
             f'<button class="plain" name="handler" value="{escape(name)}" data-confirm="تحويل طلب {number} إلى {escape(name)}؟">{escape(name)}</button>'
             for name in dict.fromkeys(self.staff.values()) if self.normalize(name) != now)
-        return self.form(f"/site/order/{number}", ('<input type="hidden" name="back" value="1">' if back else "")
+        return self.form(f"/site/order/{number}", (f'<input type="hidden" name="back" value="{self.back}">' if back else "")
                          + f'<div class="row">{buttons}</div>') if buttons else ""
 
     def card(self, job):
@@ -318,7 +343,7 @@ class Site:
             actions = f'<a class="act full" href="{path}">دفع الزبون</a>'
         else:
             step = self.following(job)[0]
-            actions = self.form(path, '<input type="hidden" name="back" value="1">'
+            actions = self.form(path, f'<input type="hidden" name="back" value="{self.back}">'
                                 f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(stage, step)}؟{" " + self.warning(job) if step == "جاهز" else ""}">'
                                 f"{self.button(stage, step)}</button>") + f'<a class="act" href="{path}">فتح</a>'
         give = self.transfer(job, back=True)
@@ -334,11 +359,18 @@ class Site:
             steps = ("جاهز", "تركيب", "تحضير")
         return steps
 
-    def board(self):
+    def board(self, mine=False):
+        """Every open order this person may see, or only the ones they are responsible for."""
+        mine = mine or not self.manager
+        self.back = "mine" if mine and self.manager else "1"
         jobs = [job for job in self.view["jobs"] if is_open(job, self.view) and self.visible(job)]
+        own = [job for job in jobs if self.holds(job)]
+        jobs = own if mine else jobs
         jobs.sort(key=lambda job: (job.due or "9999", order_number(job) or 0))
-        tasks = self.tasks()
+        tasks = self.tasks(mine)
         parts, tiles = [self.task_section(tasks)], []
+        if own and not mine:
+            tiles.append(f'<a href="/site/mine" style="background:#17233a"><strong>{len(own)}</strong>في مسؤوليتي</a>')
         if tasks:
             tiles.append(f'<a href="#tasks" style="background:#4a5568"><strong>{len(tasks)}</strong>شغل المطبعة</a>')
         stages = [*STAGES, *sorted({self.view["statuses"][job.key] for job in jobs} - set(STAGES))]
@@ -351,9 +383,10 @@ class Site:
                 parts.append(f'<h2 id="s{index}">{escape(TITLES.get(stage, stage))} <span>({len(chosen)})</span></h2>'
                              f'<div class="grid">{"".join(map(self.card, chosen))}</div>')
         if not jobs and not tasks:
-            parts.append(f'<p class="empty">{"لا يوجد شغل عندك الآن." if self.crew else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>')
-        head = f'<h1>الطلبات الجارية: {len(jobs)}</h1><nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
-        return self.page("الطلبات الجارية", head + "".join(parts), "/site")
+            parts.append(f'<p class="empty">{"لا يوجد شغل عندك الآن." if mine else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>')
+        title = "الطلبات التي في مسؤوليتي" if mine else "الطلبات الجارية"
+        head = f'<h1>{title}: {len(jobs)}</h1>{self.news(own)}<nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
+        return self.page(title, head + "".join(parts), "/site/mine" if self.back == "mine" else "/site")
 
     def order_page(self, job):
         number, stage = order_number(job), self.view["statuses"][job.key]
@@ -373,6 +406,9 @@ class Site:
             facts += [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
             facts.append(("الدفع", "<br>".join(self.payment(job))))
         parts = [f"<h1>طلب {number} — {escape(job.name)}</h1>"]
+        handed = self.handed(job) if opened else None
+        if handed:
+            parts.append(f'<p class="empty" data-seen="{escape(handed.key)}">في مسؤوليتك. حوّله إليك {escape(self.person(handed.source))} في {day_text(handed.day)}.</p>')
         parts.append("<p>هذا الطلب ملغي.</p>" if stage == CANCELLED else f'<ul class="steps">{steps}</ul>')
         if not opened and stage != CANCELLED:
             parts.append("<p>هذا الطلب مغلق: تم التسليم والدفع بالكامل.</p>")

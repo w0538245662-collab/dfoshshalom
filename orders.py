@@ -414,12 +414,14 @@ def notices(entries, view, designers, normalize, known=None, former=frozenset())
             phone = staff.get(normalize(person))
             if job and view["handlers"].get(job.key) == person and phone != entry.source:
                 number = order_number(job)
-                text = (f"مطبعة السلام — طلب انتقل إليك للمتابعة\nطلب رقم {number}\nالزبون: {job.name}\n"
+                giver = next((name for name, number in staff.items() if number == entry.source), "")
+                text = ("مطبعة السلام — تم تحويل طلب إليك" + (f" من {giver}" if giver else "") + f"\nطلب رقم {number}\nالزبون: {job.name}\n"
                         f"{customer_phone(job, view, normalize)}\nالشغل: {order_work(job)}\nالمرحلة: {stage}"
                         + (f"\nموعد التسليم: {job.due}" if job.due else "")
                         + (f"\nعند الانتهاء من التصميم اكتب: طلب {number} جاهز" if stage == "تصميم" else
                            f"\nالباقي للدفع: {view['dues'][job.key]:,} ₪\nعند انتهاء التركيب أو التسليم اكتب: طلب {number} تم التركيب"
-                           f"\nيبقى الطلب عندك حتى يُدفع كل المبلغ. عندها اكتب: طلب {number} مغلق"))
+                           f"\nيبقى الطلب عندك حتى يُدفع كل المبلغ. عندها اكتب: طلب {number} مغلق")
+                        + "\nأو من الموقع: تجده بين الطلبات التي في مسؤوليتك.")
                 result.append((entry, phone, text, f"المسؤول {person}"))
         if entry.kind == "order":
             text = (f"مطبعة السلام — طلب جديد للتصميم\nطلب رقم {order_number(entry)}\nالزبون: {entry.name}\n"
