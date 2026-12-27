@@ -12,6 +12,8 @@ BANK_TAB = "'الأرصدة البنكية'"
 INVENTORY_TAB = "'مخزون المطبعة'"
 CHATS_TITLE = "محادثات واتساب"
 CHATS_TAB = f"'{CHATS_TITLE}'"
+ORDERS_TITLE = "الطلبات الجارية"
+ORDERS_SHEET_ID = 20261227
 CHATS_HEADER = ["معرف الرسالة", "الوقت", "المرسل", "الرسالة", "الرد"]
 OPERATIONS = {
     "زبون جديد": "customer",
@@ -355,12 +357,36 @@ def describe(entry, result):
     return f"سُجّل الزبون {name}."
 
 
+def orders_page_requests(widths):
+    """The one-time request that adds the open-orders tab, right to left, with a fixed header."""
+    def block(first, last, style, fields, columns=(0, len(widths))):
+        return {"repeatCell": {
+            "range": {"sheetId": ORDERS_SHEET_ID, "startRowIndex": first, "endRowIndex": last,
+                      "startColumnIndex": columns[0], "endColumnIndex": columns[1]},
+            "cell": {"userEnteredFormat": style}, "fields": f"userEnteredFormat({fields})"}}
+
+    dark, light = {"red": 0.11, "green": 0.27, "blue": 0.53}, {"red": 1, "green": 1, "blue": 1}
+    return [
+        {"addSheet": {"properties": {
+            "sheetId": ORDERS_SHEET_ID, "title": ORDERS_TITLE, "index": 0, "rightToLeft": True,
+            "gridProperties": {"rowCount": 300, "columnCount": len(widths), "frozenRowCount": 2}}}},
+        block(0, 1, {"textFormat": {"bold": True, "fontSize": 14}}, "textFormat"),
+        block(1, 2, {"backgroundColor": dark, "textFormat": {"bold": True, "foregroundColor": light}},
+              "backgroundColor,textFormat"),
+        block(2, 300, {"wrapStrategy": "WRAP", "verticalAlignment": "TOP"}, "wrapStrategy,verticalAlignment"),
+        block(2, 300, {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}, "numberFormat", (7, 9)),
+    ] + [{"updateDimensionProperties": {
+        "range": {"sheetId": ORDERS_SHEET_ID, "dimension": "COLUMNS", "startIndex": index, "endIndex": index + 1},
+        "properties": {"pixelSize": width}, "fields": "pixelSize"}} for index, width in enumerate(widths)]
+
+
 class SheetLedger:
     def __init__(self, spreadsheet_id):
         self.spreadsheet_id = spreadsheet_id
         self.service = None
         self.sheets = None
         self.cells = None
+        self.page_ready = False
 
     def values(self):
         if self.service is None:
@@ -508,6 +534,26 @@ class SheetLedger:
                 body={"values": [list(row)]},
             ).execute()
         except Exception as error:
+            raise LedgerUnavailable from error
+
+    def write_orders_page(self, rows, widths):
+        """Replace the open-orders tab, creating it on first use. It is only a view; nothing reads it back."""
+        try:
+            self.values()
+            if not self.page_ready:
+                tabs = self.sheets.get(spreadsheetId=self.spreadsheet_id,
+                                       fields="sheets.properties.title").execute().get("sheets", [])
+                if ORDERS_TITLE not in {tab["properties"]["title"] for tab in tabs}:
+                    self.sheets.batchUpdate(spreadsheetId=self.spreadsheet_id, body={
+                        "requests": orders_page_requests(widths)}).execute()
+                self.page_ready = True
+            blank = [[""] * len(widths)] * max(0, 200 - len(rows))  # wipes orders that were closed
+            self.values().update(
+                spreadsheetId=self.spreadsheet_id, range=f"'{ORDERS_TITLE}'!A1",
+                valueInputOption="RAW", body={"values": rows + blank},
+            ).execute()
+        except Exception as error:
+            self.page_ready = False
             raise LedgerUnavailable from error
 
     def append_product(self, name, unit, amount):

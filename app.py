@@ -16,22 +16,25 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
+from ledger import (ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, job_line, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, project)
 from orders import (ALLOWED_SENDERS, DESIGN_DONE, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, is_order_command,
                     notices, order_reply, pending, responsible, staff_phones)
-from report import EVENING_REQUESTS, REPORT_REQUESTS, daily_report, evening_report
+from report import (EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, daily_report, evening_report,
+                    orders_page)
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
 # Messages are answered one at a time; a redelivery waits, then reuses the first reply.
 message_lock = Lock()
+written_page = None  # the day and the ledger rows the open-orders tab was last written from
 recent_replies = OrderedDict()
 REPORT_PHONES = ("+972508885806", "+972538245662")  # the owner and the manager
 REPORT_HOURS = range(8, 14)
 EVENING_PHONES = REPORT_PHONES + (PRODUCTION_PHONE,)
 EVENING_HOURS = range(18, 22)
+PAGE_REQUESTS = {"صفحة الطلبات", "رابط الطلبات", "صفحة الطلبات الجارية"}
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
 MONTHS = ("يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو",
@@ -62,7 +65,7 @@ LEDGER_HELP = (
     "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / تنفيذ / جاهز / تم التسليم / ملغي\n"
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
-    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\n\n"
+    "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nصفحة الطلبات\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
     "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
@@ -280,6 +283,9 @@ def ledger_reply(message, event_key, sender):
     query = normalize_name(text)
     if query == "طريقة التسجيل":
         return LEDGER_HELP, None
+    if query in PAGE_REQUESTS:
+        return ("صفحة الطلبات الجارية:\nhttps://docs.google.com/spreadsheets/d/"
+                f"{os.environ['PRINT_LEDGER_SHEET_ID']}/edit#gid={ORDERS_SHEET_ID}"), None
     about_order = is_order_command(text, query)
     try:
         opening = None if about_order else parse_new_customer(text)
@@ -540,6 +546,33 @@ def evening_text(ledger, entries, view):
                           lambda job: responsible(job, view, staff, designers, normalize_name)[1])[:4000]
 
 
+def refresh_orders_page():
+    """Bring the open-orders tab up to date. It never affects a reply: any failure is only logged."""
+    global written_page
+    spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
+    if not spreadsheet_id:
+        return
+    try:
+        now = datetime.now(ZoneInfo("Asia/Jerusalem"))
+        ledger = sheet_ledger(spreadsheet_id)
+        entries = ledger.read()
+        source = (now.date(), entries)
+        if source == written_page:
+            return
+        view = project(entries, normalize_name)
+        designers = designer_names(ledger.workers(), normalize_name)
+        staff = staff_phones(view, designers, normalize_name)
+        rows = orders_page(entries, view, now.date(),
+                           lambda job: responsible(job, view, staff, designers, normalize_name)[1], normalize_name)
+        if rows == written_page:
+            return
+        title = [f"الطلبات الجارية: {len(rows)} — مطبعة السلام — آخر تحديث {now:%Y-%m-%d %H:%M}"]
+        ledger.write_orders_page([title + [""] * (len(PAGE_HEADER) - 1), PAGE_HEADER, *rows], PAGE_WIDTHS)
+        written_page = source
+    except Exception as error:
+        print(f"Orders page not updated ({type(error).__name__})", flush=True)
+
+
 def send_daily_report(api_key, account_id):
     """Send the morning report and each person's open orders, or the evening summary, once each.
     True when nothing is left for now."""
@@ -621,7 +654,7 @@ def quick_reply(message, event_key, sender):
             return None
         if not opening and command[5] and not known:
             return None
-    fixed = (query in REPORT_REQUESTS | EVENING_REQUESTS or about_order or command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
+    fixed = (query in REPORT_REQUESTS | EVENING_REQUESTS | PAGE_REQUESTS or about_order or command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
              or query in PAY_LIST_REQUESTS or query in OPEN_JOBS_REQUESTS
              or JOB_REQUEST.fullmatch(query) or re.match(r"سعر\s", query)
              or BALANCE_QUESTION.fullmatch(query) or query in {"المقبوضات", "الشيكات المستلمة"})
@@ -830,10 +863,12 @@ class Handler(BaseHTTPRequestHandler):
         ).hexdigest()
         if sender not in ALLOWED_SENDERS:
             self.answer_designer(message, event_key, sender, api_key, account_id)
-            return
-
+        else:
+            with message_lock:
+                self.answer(message, event_key, sender, api_key, account_id)
+        # After the answer went out, so the page never delays it.
         with message_lock:
-            self.answer(message, event_key, sender, api_key, account_id)
+            refresh_orders_page()
 
     def answer_designer(self, message, event_key, sender, api_key, account_id):
         try:
@@ -904,5 +939,6 @@ if __name__ == "__main__":
             print(f"Print ledger ready ({len(records)} structured records)", flush=True)
         except LedgerUnavailable:
             print("Print ledger unavailable at startup", flush=True)
+    refresh_orders_page()
     print(f"Claude conversation {'on' if os.environ.get('ANTHROPIC_API_KEY') else 'off'}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), Handler).serve_forever()

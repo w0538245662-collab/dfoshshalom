@@ -3,7 +3,7 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CANCELLED, DELIVERED, is_open, order_label
+from ledger import CANCELLED, DELIVERED, is_open, order_label, order_number, order_work
 from orders import pending
 
 REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
@@ -206,3 +206,35 @@ def evening_report(entries, view, today, who):
     if not saved:
         parts.append("لم يُسجَّل شيء اليوم. إذا أُنجز شغل أو قُبض مبلغ، اكتبوه هنا.")
     return "\n\n".join(parts)
+
+
+PAGE_HEADER = ["رقم الطلب", "الزبون", "الشغل", "المرحلة", "عند", "موعد التسليم", "تنبيه",
+               "السعر ₪", "الباقي ₪", "هاتف الزبون", "تاريخ الفتح", "آخر تحديث", "تفاصيل وملاحظات"]
+PAGE_WIDTHS = [75, 150, 260, 85, 100, 105, 80, 85, 85, 110, 95, 95, 380]
+
+
+def orders_page(entries, view, today, who, normalize):
+    """Rows of the open-orders tab, without the title: unfinished work by due date, then unpaid deliveries."""
+    now, tomorrow = today.isoformat(), (today + timedelta(days=1)).isoformat()
+
+    def alert(job):
+        if view["statuses"][job.key] == DELIVERED:
+            return "بانتظار الدفع"
+        if not job.due:
+            return "بلا موعد"
+        return "متأخر" if job.due < now else {now: "اليوم", tomorrow: "غدًا"}.get(job.due, "")
+
+    def details(job):
+        about = re.compile(rf"طلب رقم {order_number(job)}(?!\d)\s*:?\s*") if order_number(job) else None
+        notes = [about.sub("", entry.detail, count=1) for entry in entries
+                 if about and entry.kind == "note" and about.search(entry.detail)]
+        return "\n".join(f"• {note}" for note in reversed(notes))[:1000]  # the newest note first
+
+    rows = []
+    for job in sorted((job for job in view["jobs"] if is_open(job, view)),
+                      key=lambda job: (not pending(job, view), job.due or "9999", order_number(job) or 0)):
+        phone = view["phones"].get(normalize(job.name))
+        rows.append([order_number(job) or "", job.name, order_work(job), view["statuses"][job.key], who(job),
+                     job.due, alert(job), job.amount, view["dues"].get(job.key, ""),
+                     f"0{phone[4:]}" if phone else "", job.day, view["updates"].get(job.key, job.day), details(job)])
+    return rows
