@@ -11,10 +11,13 @@ import secrets
 import time
 from datetime import date, timedelta
 from html import escape
+from urllib.parse import quote
 
 from ledger import CANCELLED, DELIVERED, describe, is_open, order_number, order_work
 
 LOGIN_SECONDS = 15 * 60
+# The shop's own WhatsApp number, with the word that asks for a login link already typed.
+ASK_LINK = "https://wa.me/972542777732?text=" + quote("الموقع")
 SESSION_SECONDS = 90 * 24 * 3600
 STAGES = ("تصميم", "تنفيذ", "طباعة", "تحضير", "جاهز", "تركيب", DELIVERED)
 NEXT = {
@@ -57,6 +60,7 @@ a{color:var(--brand)}
 .card .go{display:flex;gap:8px;margin-top:12px}
 .card .go form{flex:1}.card .go button{width:100%}
 .act{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:8px 16px;border:1px solid var(--brand);border-radius:6px;font-weight:600;text-decoration:none;background:#fff}
+.act.wa{background:#17694a;border-color:#17694a;color:#fff;min-height:58px;font-size:18px;padding:8px 26px}
 .act.full{flex:1;background:var(--brand);color:#fff}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:8px;margin:0 0 6px}
 .tiles a{color:#fff;border-radius:8px;padding:8px 10px;text-decoration:none;line-height:1.35}
@@ -115,7 +119,7 @@ LOGIN_SCRIPT = """
 var t=location.hash.slice(1),p=document.getElementById('state');
 if(t){history.replaceState(null,'',location.pathname);p.textContent='جارٍ الدخول…';
 fetch('/site/login',{method:'POST',body:t}).then(function(r){
-  if(r.ok)location.replace('/site');else p.textContent='انتهت صلاحية الرابط. اكتب «الموقع» على واتساب لرقم المطبعة ليصلك رابط جديد.';
+  if(r.ok)location.replace('/site');else p.textContent='انتهت صلاحية الرابط. اضغط الزر لتطلب رابطًا جديدًا.';
 }).catch(function(){p.textContent='تعذّر الاتصال. افتح الرابط من واتساب مرة أخرى.'})}
 """
 
@@ -151,8 +155,10 @@ def page(title, body, nonce, nav="", flash=None, script=SCRIPT):
 
 
 def login_page(nonce):
-    return page("مطبعة السلام", '<h1>دخول العاملين</h1><p id="state">للدخول، اكتب «الموقع» على واتساب لرقم المطبعة، '
-                "ثم افتح الرابط الذي يصلك.</p>", nonce, script=LOGIN_SCRIPT)
+    return page("مطبعة السلام", '<h1>دخول العاملين</h1><p id="state">للدخول، اطلب رابطك الشخصي من واتساب.</p>'
+                f'<p><a class="act wa" href="{ASK_LINK}">اطلب الرابط من واتساب</a></p>'
+                "<p>1. اضغط الزر، ثم اضغط «إرسال» في واتساب.<br>2. افتح الرابط الذي يصلك في المحادثة.</p>"
+                '<p class="empty">يعمل فقط من رقم هاتف مسجّل في المطبعة.</p>', nonce, script=LOGIN_SCRIPT)
 
 
 class Site:
