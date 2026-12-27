@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from html import escape
 from urllib.parse import quote
 
+from orders import without_money
 from ledger import CANCELLED, DELIVERED, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, order_work, task_parts
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
@@ -240,7 +241,7 @@ class Site:
         self.former = former_customers(entries, normalize)
         self.me = ""  # the phone of the person signed in
         self.back = "1"  # where a button on a card returns to: all orders, or "mine"
-        self.crew = False  # a worker who makes and installs signs: only the orders handed to them, and no new ones
+        self.crew = False  # a worker who makes and installs signs: only the orders handed to them, no new ones and no money
 
     def warning(self, job):
         """What to confirm before "ready", which tells the customer unless they are from before these messages."""
@@ -253,7 +254,10 @@ class Site:
         return next((job for job in self.view["jobs"] if order_number(job) == number and self.visible(job)), None)
 
     def money(self, job):
-        return self.manager or self.view["statuses"][job.key] != "تصميم"
+        return self.manager or not self.crew and self.view["statuses"][job.key] != "تصميم"
+
+    def work(self, job):
+        return without_money(order_work(job)) if self.crew else order_work(job)
 
     def page(self, title, body, current=""):
         links = [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد")]) + [
@@ -346,7 +350,7 @@ class Site:
 
     def card(self, job):
         number = order_number(job)
-        inner = (f"<b>{escape(f'{number} — ' if number else '')}{escape(job.name)}</b><p>{escape(order_work(job))}</p>"
+        inner = (f"<b>{escape(f'{number} — ' if number else '')}{escape(job.name)}</b><p>{escape(self.work(job))}</p>"
                  f'<div class="facts"><span>عند {escape(self.who(job))}</span>{self.due(job)}'
                  + "</div>" + (f'<div class="facts">{"".join(self.payment(job))}</div>' if number and self.money(job) else ""))
         if not number:
@@ -370,7 +374,7 @@ class Site:
             steps = ("تحضير", "طباعة", *steps[2:])
         if self.view["statuses"][job.key] == "طباعة" and order_work(job).startswith(PICKED_UP):
             steps = ("جاهز", "تركيب", "تحضير")
-        if free(job) and DELIVERED not in steps:  # it can simply be finished, from any stage
+        if (free(job) or self.crew) and DELIVERED not in steps:  # it can simply be finished, from any stage
             steps = (DELIVERED, *steps) if order_work(job).startswith(REPAIR) else (*steps, DELIVERED)
         return steps
 
@@ -411,11 +415,11 @@ class Site:
         steps = "".join(
             f'<li class="{"now" if name == stage and opened else "past" if name in passed else ""}">{escape(name)}</li>'
             for name in (("تصميم",) if first_stage(job) == "تصميم" or "تصميم" in passed else ()) + ("طباعة", "تحضير", "تركيب", DELIVERED) + ((stage,) if stage in {"تنفيذ", "جاهز"} else ()))
-        steps += "" if free(job) else f'<li class="{"past" if not due and stage != CANCELLED else "now" if stage == DELIVERED else ""}">الدفع</li>'
+        steps += "" if free(job) or self.crew else f'<li class="{"past" if not due and stage != CANCELLED else "now" if stage == DELIVERED else ""}">الدفع</li>'
         phone = self.view["phones"].get(self.normalize(job.name))
         facts = [("الزبون", escape(job.name)),
                  ("الهاتف", f'<a href="tel:0{phone[4:]}" dir="ltr">0{phone[4:]}</a>' if phone else "غير مسجّل"),
-                 ("الشغل", escape(order_work(job))), ("عند", escape(self.who(job)) if opened else "—"),
+                 ("الشغل", escape(self.work(job))), ("عند", escape(self.who(job)) if opened else "—"),
                  ("التسليم", self.due(job).replace("التسليم ", "") or day_text(job.due) or "—")]
         if money:
             facts += [] if free(job) else [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
@@ -448,7 +452,7 @@ class Site:
         give = self.transfer(job) if opened else ""
         if give:
             parts.append(f'<div class="box"><h2>الطلب عند {escape(self.who(job))}. تحويله إلى</h2>{give}'
-                         '<p class="empty">من يستلمه تصله رسالة واتساب، ويتابعه حتى الدفع.</p></div>')
+                         '<p class="empty">من يستلمه تصله رسالة واتساب، ويتابعه حتى ' + ("ينتهي" if self.crew else "الدفع") + '.</p></div>')
         if opened:
             parts.append('<div class="box"><h2>إضافة تفاصيل</h2>' + self.form(path, (
                 '<label>المقاس، النوع، أو أي ملاحظة<textarea name="note" rows="2" maxlength="500" required></textarea></label>'
@@ -463,7 +467,7 @@ class Site:
 
     def button(self, job, name):
         stage = self.view["statuses"][job.key]
-        return ("تم التركيب" if stage == "تركيب" else "خلص الشغل" if free(job) else "استلمه الزبون") if name == DELIVERED else (
+        return ("تم التركيب" if stage == "تركيب" else "خلص الشغل" if free(job) or self.crew else "استلمه الزبون") if name == DELIVERED else (
             f"{FINISHED[stage]}، {BUTTONS[name]}" if stage in FINISHED else BUTTONS[name])
 
     def changes(self, job, path, stage):
@@ -484,8 +488,9 @@ class Site:
 
     def notes(self, job):
         about = re.compile(rf"طلب رقم {order_number(job)}(?!\d)\s*:?\s*")
-        return [about.sub("", entry.detail, count=1) for entry in reversed(self.entries)
-                if entry.kind == "note" and about.search(entry.detail)]
+        notes = [about.sub("", entry.detail, count=1) for entry in reversed(self.entries)
+                 if entry.kind == "note" and about.search(entry.detail)]
+        return list(filter(None, map(without_money, notes))) if self.crew else notes
 
     def timeline(self, job, money):
         lines, key = [], self.normalize(job.name)

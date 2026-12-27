@@ -18,9 +18,9 @@ from zoneinfo import ZoneInfo
 
 import board
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (CANCELLED, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
+from ledger import (CANCELLED, DELIVERED, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project)
-from orders import (ALLOWED_SENDERS, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
+from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
                     WORK_REQUESTS, task_reply, work_lines)
@@ -483,7 +483,11 @@ def designer_create(text, ledger, view, event_key, sender, today):
 
 
 def crew_answer(query, done, acting, ledger, view, staff, designers, event_key, sender, today):
-    """Answer a worker who makes and installs signs, only about the orders handed to them."""
+    """Answer a worker who makes and installs signs, only about the orders handed to them and never about money."""
+    if any(pattern.fullmatch(query) for pattern in (PAID, PAY_DATE, PAYMENT, OWN_PAYMENT, CHARGED)):
+        return "الدفع والأسعار عند المسؤولين فقط. عند انتهاء الشغل اكتب: طلب 5 خلص\nلتحديد موعد التسليم اكتب: طلب 5 تسليم 30/12/2026"
+    if CLOSE.fullmatch(query):  # for a worker "closed" means the work is done
+        query = f"طلب {CLOSE.fullmatch(query)[1]} تم التركيب"
     saved = next((entry for entry in ledger.read() if entry.key == event_key), None)
     if done and not STATUS.fullmatch(query):  # "order 5 is finished"
         match = DESIGN_DONE.fullmatch(query)
@@ -499,11 +503,17 @@ def crew_answer(query, done, acting, ledger, view, staff, designers, event_key, 
     if named and not saved and (job is None or responsible(job, view, staff, designers, normalize_name)[0] != sender):
         return "هذا الطلب ليس عندك الآن."
     if not acting:
-        return designer_reply(query, view, normalize_name)
+        return designer_reply(query, view, normalize_name, crew=True)
     moving = STATUS.fullmatch(query)
     if moving and STATUS_WORDS[moving[2]] == CANCELLED:
         return "إلغاء الطلب عند المسؤولين فقط."
-    return designer_order(query, ledger, view, event_key, sender, today, normalize_name)
+    reply = designer_order(query, ledger, view, event_key, sender, today, normalize_name)
+    saved = next((entry for entry in ledger.read() if entry.key == event_key), None)
+    if saved and saved.kind == "status":  # the usual confirmation tells what is left to pay
+        stage, number, _ = saved.detail.split(" | ", 2)
+        return f"طلب {number} — {saved.name} — الحالة الآن: {stage}." + (
+            " شكرًا، انتهى شغلك على هذا الطلب." if stage == DELIVERED else "")
+    return reply
 
 
 def designer_answer(message, event_key, sender):
@@ -580,6 +590,7 @@ def send_notices(event_key, api_key, account_id, ask=True):
         if sent is False:
             raise URLError("notice not accepted")
         lines.append(f"أُرسلت رسالة إلى {who}." if sent else f"تعذّر إرسال رسالة إلى {who}. راجع رقمه.")
+    ask = ask and not is_crew(saved[0].source, view, designers, normalize_name)
     return lines + (follow_up(saved, view, today, normalize_name) if ask else [])
 
 
@@ -671,7 +682,7 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
                       lambda source: person_name(source, staff), names, datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat(),
                       csrf, normalize_name, nonce, flash)
     site.me = phone
-    site.crew = not manager and phone not in {view["phones"].get(normalize_name(name)) for name in designers}
+    site.crew = is_crew(phone, view, designers, normalize_name)
     return site
 
 
