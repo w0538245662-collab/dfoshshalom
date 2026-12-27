@@ -10,10 +10,10 @@ from collections import OrderedDict
 from datetime import datetime
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock
+from threading import Lock, Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from zoneinfo import ZoneInfo
 
 import board
@@ -37,6 +37,9 @@ REPORT_PHONES = ("+972508885806", "+972538245662")  # the owner and the manager
 REPORT_HOURS = range(8, 14)
 EVENING_PHONES = REPORT_PHONES + (PRODUCTION_PHONE,)
 EVENING_HOURS = range(18, 22)
+# The free server sleeps after 15 quiet minutes. Awake only these hours: the free plan has 750 hours a month for all services.
+AWAKE_HOURS = range(7, 22)
+AWAKE_SECONDS = 600
 PAGE_REQUESTS = {"صفحة الطلبات", "رابط الطلبات", "صفحة الطلبات الجارية"}
 SITE_REQUESTS = {"الرابط", "رابط", "اين الرابط", "وين الرابط", "اين الموقع", "وين الموقع", "الموقع", "موقع", "رابط الموقع", "موقع الطلبات", "האתר", "אתר"}
 site_results = OrderedDict()  # what the last site changes said, shown once on the next page
@@ -1402,6 +1405,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+def stay_awake(url):
+    """Visit our own address during working hours, so the site opens at once. True if it was visited."""
+    if datetime.now(ZoneInfo("Asia/Jerusalem")).hour not in AWAKE_HOURS:
+        return False
+    try:
+        with urlopen(url, timeout=60) as response:
+            response.read(1024)
+    except (OSError, ValueError) as error:
+        print(f"Stay-awake visit failed ({type(error).__name__})", flush=True)
+    return True
+
+
+def keep_awake(url):
+    while True:
+        time.sleep(AWAKE_SECONDS)
+        stay_awake(url)
+
+
 if __name__ == "__main__":
     spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
     if spreadsheet_id:
@@ -1412,4 +1433,6 @@ if __name__ == "__main__":
             print("Print ledger unavailable at startup", flush=True)
     refresh_orders_page()
     print(f"Claude conversation {'on' if os.environ.get('ANTHROPIC_API_KEY') else 'off'}", flush=True)
+    if os.environ.get("RENDER_EXTERNAL_URL"):
+        Thread(target=keep_awake, args=(os.environ["RENDER_EXTERNAL_URL"],), daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), Handler).serve_forever()
