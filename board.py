@@ -109,6 +109,7 @@ summary{cursor:pointer;padding:10px 0;color:var(--brand)}
 .flash.bad{background:#fdeceb;border-color:var(--late)}
 .log{margin:0;padding-inline-start:20px}.log li{margin-bottom:6px;overflow-wrap:anywhere}
 .empty{color:var(--soft)}
+.me-now{margin-top:28px;font-size:14px}
 """
 SCRIPT = """
 document.addEventListener('submit',function(e){
@@ -171,6 +172,12 @@ def signed_phone(secret, kind, token):
     return "+" + match[3] if int(match[4]) >= time.time() else None
 
 
+def short_code(secret, phone=""):
+    """The word in the managers' one short link, or in a designer's own. Derived, so it is written nowhere; a new number here changes it."""
+    value, letters = int(digest(secret, f"short-link:1{phone}"), 16), "abcdefghjkmnpqrstuvwxyz23456789"
+    return "".join(letters[value // len(letters) ** place % len(letters)] for place in range(8))
+
+
 def day_text(day):
     return f"{day[8:]}/{day[5:7]}/{day[:4]}" if re.fullmatch(r"\d{4}-\d\d-\d\d", day) else day
 
@@ -183,8 +190,20 @@ def page(title, body, nonce, nav="", flash=None, script=SCRIPT):
             f'<main>{notice}{body}</main><script nonce="{nonce}">{script}</script></body></html>')
 
 
-def login_page(nonce):
-    return page("مطبعة السلام", '<h1>دخول العاملين</h1><p id="state">للدخول، اطلب رابطك الشخصي من واتساب.</p>'
+def names_page(nonce, code, people):
+    """After the short link: choose who is using this browser, once."""
+    buttons = "".join(f'<button name="who" value="{phone[1:]}">{escape(name)}</button>' for phone, name in people)
+    return page("مطبعة السلام", '<h1>من يستعمل هذا الجهاز؟</h1><form method="post" action="/site/enter">'
+                f'<input type="hidden" name="code" value="{code}"><div class="row big">{buttons}</div></form>'
+                '<p class="empty">اختر اسمك أنت. كل تحديث من هذا الجهاز يُسجَّل بهذا الاسم.</p>', nonce)
+
+
+def login_page(nonce, wrong=False):
+    return page("مطبعة السلام", '<h1>دخول العاملين</h1>'
+                + ('<p class="flash bad" role="alert">الرمز غير صحيح. تأكد من الأحرف وحاول مرة أخرى.</p>' if wrong else "")
+                + '<form method="post" action="/site/enter"><div class="row"><label>رمز المطبعة'
+                '<input name="code" dir="ltr" required maxlength="20" autocapitalize="none" autocomplete="off" spellcheck="false"></label>'
+                '<button>دخول</button></div></form><p id="state">أو اطلب رابطك من واتساب:</p>'
                 f'<p><a class="act wa" href="{ASK_LINK}">اطلب الرابط من واتساب</a></p>'
                 "<p>1. اضغط الزر، ثم اضغط «إرسال» في واتساب.<br>2. افتح الرابط الذي يصلك في المحادثة.</p>"
                 '<p class="empty">يعمل فقط من رقم هاتف مسجّل في المطبعة.</p>', nonce, script=LOGIN_SCRIPT)
@@ -198,6 +217,7 @@ class Site:
         self.who, self.person, self.staff, self.today = who, person, staff, today
         self.csrf, self.normalize, self.nonce, self.flash = csrf, normalize, nonce, flash
         self.former = former_customers(entries, normalize)
+        self.me = ""  # the phone of the person signed in
 
     def warning(self, job):
         """What to confirm before "ready", which tells the customer unless they are from before these messages."""
@@ -216,7 +236,10 @@ class Site:
         links = [("/site", "الطلبات"), ("/site/new", "طلب جديد"),
                  ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
         nav = "".join(f'<a href="{path}"{" aria-current=page" if path == current else ""}>{name}</a>' for path, name in links)
-        return page(title, body, self.nonce, nav, self.flash)
+        me = escape(self.staff.get(self.me, ""))
+        change = ' — <a href="/site/who">لست أنت؟ غيّر الاسم</a>' if self.manager else ""
+        foot = f'<p class="empty me-now">أنت داخل باسم: {me}{change}</p>' if me else ""
+        return page(title, body + foot, self.nonce, nav, self.flash)
 
     def form(self, action, inner):
         return (f'<form method="post" action="{action}"><input type="hidden" name="csrf" value="{self.csrf}">'

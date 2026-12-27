@@ -558,6 +558,12 @@ def evening_text(ledger, entries, view):
                           lambda source: person_name(source, staff))[:4000]
 
 
+def designer_phones(entries, workers):
+    view = project(entries, normalize_name)
+    phones = {view["phones"].get(normalize_name(name)) for name in designer_names(workers, normalize_name)}
+    return sorted(phones - {None} - ALLOWED_SENDERS)
+
+
 def person_name(source, staff):
     """The registered name of whoever recorded a row; the number when it has no name."""
     if not re.fullmatch(r"\+9725[0-9]{8}", source):
@@ -567,10 +573,13 @@ def person_name(source, staff):
 
 def site_link(phone):
     """A personal link that signs this number in. It is never stored with the conversation."""
-    base = os.environ.get("RENDER_EXTERNAL_URL", "https://dfoshshalom.onrender.com")
-    token = board.sign(os.environ["WEBHOOK_SECRET"], "login", phone, board.LOGIN_SECONDS)
-    return (f"موقع متابعة الطلبات:\n{base}/site#{token}\n"
-            "هذا رابطك الدائم: اضغط عليه فيفتح الموقع مباشرة، من الهاتف أو الكمبيوتر.\n"
+    base, secret = os.environ.get("RENDER_EXTERNAL_URL", "https://dfoshshalom.onrender.com"), os.environ["WEBHOOK_SECRET"]
+    if phone in ALLOWED_SENDERS:
+        return (f"موقع متابعة الطلبات:\n{base}/site/{board.short_code(secret)}\n"
+                "يفتح مباشرة في أي متصفح، من الهاتف أو الكمبيوتر. اختر اسمك أول مرة فقط.\n"
+                "الرابط لكم أنتم الثلاثة فقط، فمن يفتحه يرى كل بيانات المطبعة.")
+    return (f"موقع متابعة الطلبات:\n{base}/site/{board.short_code(secret, phone)}\n"
+            "هذا رابطك الدائم: يفتح مباشرة في أي متصفح، من الهاتف أو الكمبيوتر.\n"
             "لا ترسله لأحد، فمن يفتحه يدخل باسمك.")
 
 
@@ -599,9 +608,11 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
     def holder(job):
         return responsible(job, view, staff, designers, normalize_name)
 
-    return board.Site(entries, view, manager, lambda job: holder(job)[0] == phone, lambda job: holder(job)[1],
+    site = board.Site(entries, view, manager, lambda job: holder(job)[0] == phone, lambda job: holder(job)[1],
                       lambda source: person_name(source, staff), names, datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat(),
                       csrf, normalize_name, nonce, flash)
+    site.me = phone
+    return site
 
 
 def site_order_change(site, job, form, event_key, phone):
@@ -748,7 +759,8 @@ def send_daily_report(api_key, account_id):
         tasks = daily_tasks(view, designer_names(ledger.workers(), normalize_name), day, normalize_name)
         messages += [(f"tasks-{day}-{phone[-4:]}", phone, "متابعة الطلبات", text) for phone, text in tasks.items()]
     # Once ever, apart from the reports, which people may forward.
-    messages += [(f"site-link-{phone[-4:]}", phone, "رابط الموقع", site_link(phone)) for phone in EVENING_PHONES]
+    messages += [(f"site-short-{phone[-4:]}", phone, "رابط الموقع", site_link(phone))
+                 for phone in (*EVENING_PHONES, *designer_phones(entries, ledger.workers()))]
     for key, phone, title, text in messages:
         if key in sent or key in recent_replies:
             continue
@@ -761,7 +773,7 @@ def send_daily_report(api_key, account_id):
         if not delivered:
             complete = False  # the others still get theirs
             continue
-        if key.startswith("site-link-"):
+        if key.startswith("site-short-"):
             text = "أُرسل الرابط الشخصي."  # the link itself is never stored
         remember(key, text)
         ledger.append_chat([key, f"{now:%Y-%m-%d %H:%M}", phone, title, text])
@@ -964,11 +976,66 @@ class Handler(BaseHTTPRequestHandler):
         phone = board.signed_phone(secret, "session", match[1]) if secret and match else None
         return phone, board.digest(secret, "form:" + match[1]) if phone else ""
 
+    def log_request(self, code="-", size="-"):
+        """The usual access line, without the word of the short link."""
+        line = re.sub(r"/site/[A-Za-z0-9]{8}(?![A-Za-z0-9])", "/site/…", self.requestline)
+        self.log_message('"%s" %s %s', line, str(getattr(code, "value", code)), str(size))
+
+    def site_enter(self, code, who=""):
+        """The managers' short link asks once for the name; a designer's own link signs in as that designer only."""
+        nonce, secret = secrets.token_urlsafe(16), os.environ.get("WEBHOOK_SECRET")
+        code = code.strip().lower()
+
+        def matches(phone=""):
+            return hmac.compare_digest(code.encode(), board.short_code(secret, phone).encode())
+
+        if secret and matches():
+            allowed = "+" + who in ALLOWED_SENDERS
+        else:
+            allowed, who = False, ""
+            if secret and re.fullmatch("[a-z0-9]{8}", code):
+                try:
+                    open_site(EVENING_PHONES[0], nonce, "")  # brings the list of designers up to date
+                except LedgerUnavailable:
+                    pass
+                who = next((phone[1:] for phone in designer_phones(*(site_snapshot or ((), ()))) if matches(phone)), "")
+                allowed = bool(who)
+            if not allowed:
+                self.site_page(board.login_page(nonce, wrong=True), nonce, 403)
+                return
+        if allowed:
+            self.send_response(303)
+            self.send_header("Set-Cookie", f"staff={board.sign(secret, 'session', '+' + who, board.SESSION_SECONDS)}; Path=/site; "
+                                           f"Max-Age={board.SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax")
+            self.send_header("Location", "/site")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            names = open_site(EVENING_PHONES[0], nonce, "").staff
+        except LedgerUnavailable:
+            names = {}
+        self.site_page(board.names_page(nonce, board.short_code(secret), [
+            (phone, names.get(phone, "0" + phone[4:])) for phone in EVENING_PHONES]), nonce)
+
     def site_get(self):
         nonce, url = secrets.token_urlsafe(16), urlsplit(self.path)
         phone, csrf = self.site_session()
+        short = re.fullmatch(r"/site/([A-Za-z0-9]{8})/?", url.path)
+        if short and short[1] != "customer":
+            if phone is None:
+                self.site_enter(short[1])
+                return
+            self.send_response(303)  # already signed in on this browser
+            self.send_header("Location", "/site")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if phone is None:
             self.site_page(board.login_page(nonce), nonce)
+            return
+        if url.path == "/site/who" and phone in ALLOWED_SENDERS:
+            self.site_enter(board.short_code(os.environ["WEBHOOK_SECRET"]))
             return
         query = {name: values[0] for name, values in parse_qs(url.query).items()}
         shown = site_results.pop(query.get("m"), None)
@@ -992,7 +1059,7 @@ class Handler(BaseHTTPRequestHandler):
             if site.manager and message_lock.acquire(timeout=3):
                 try:
                     rows = [(row[3], row[4]) for row in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).chats()
-                            if row[2] == phone and not row[0].startswith(("daily-", "tasks-", "evening-", "site-link-"))][-15:]
+                            if row[2] == phone and not row[0].startswith(("daily-", "tasks-", "evening-", "site-link-", "site-short-"))][-15:]
                 except LedgerUnavailable:
                     busy = True
                 finally:
@@ -1024,6 +1091,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         phone, csrf = self.site_session()
         form = {name: values[0].strip() for name, values in parse_qs(body).items()}
+        if self.path == "/site/enter":
+            self.site_enter(form.get("code", ""), form.get("who", ""))
+            return
         if phone is None or not hmac.compare_digest(form.pop("csrf", "").encode(), csrf.encode()):
             self.send_error(403)
             return
