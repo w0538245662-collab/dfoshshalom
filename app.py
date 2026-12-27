@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 import board
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (CANCELLED, ORDERS_SHEET_ID, Entry, LedgerUnavailable, SheetLedger, describe, former_customers, job_line, open_jobs, order_entries,
+from ledger import (CANCELLED, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project)
 from orders import (ALLOWED_SENDERS, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, find_order, is_order_command, is_task_command,
@@ -68,7 +68,7 @@ UNSURE = ("لم أجد", "وجدت أكثر", "حدّد اسم", "أرسل اس�
 LEDGER_HELP = (
     "للتسجيل، استخدم إحدى الصيغ:\n"
     "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567\n"
-    "(العربون والموعد والرقم اختيارية)\nرقم | الاسم | 0501234567\n"
+    "(العربون والموعد والرقم اختيارية)\nتصليح | الاسم | التفاصيل\nبدون سعر | المطبعة | التفاصيل\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / طباعة / تحضير / تركيب / جاهز / تم التسليم / ملغي\n"
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
     "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nقائمة الشغل\nشغل: تصليح أو أي شغل بلا طلب، وكل واحد في سطر\nخلص شغل 3\nصفحة الطلبات\nالموقع\n\n"
@@ -445,7 +445,7 @@ def payables_text():
         return "غير متاح حاليًا"
 
 
-DESIGNER_CREATES = re.compile(r"(?:زبون جديد|طلب جديد|شغل جديد|رقم ?\|).*", re.DOTALL)
+DESIGNER_CREATES = re.compile(r"(?:زبون جديد|طلب جديد|شغل جديد|(?:رقم|تصليح|بدون سعر) ?\|).*", re.DOTALL)
 
 
 def designer_create(text, ledger, view, event_key, sender, today):
@@ -475,6 +475,8 @@ def designer_create(text, ledger, view, event_key, sender, today):
         ledger.append(*(order_entries(event_key, today, name, amount, detail, deposit, due, sender, view, *phone)
                         if kind == "order" else [Entry(event_key, today, kind, name, amount, detail, due, sender)]))
     saved = next(entry for entry in ledger.read() if entry.key == event_key)
+    if saved.kind == "order" and first_stage(saved) != "تصميم":
+        return f"فُتح طلب رقم {order_number(saved)} — {saved.name}. المرحلة: {first_stage(saved)}."
     if saved.kind == "order":
         return f"فُتح طلب رقم {order_number(saved)} — {saved.name}. المرحلة: تصميم. عند الانتهاء اكتب: طلب {order_number(saved)} جاهز"
     return describe(saved, project(ledger.read(), normalize_name)["results"][event_key])
@@ -732,12 +734,23 @@ def site_new_order(site, form, event_key, phone):
     if form.get("kind") not in board.KINDS:
         raise ValueError("اختر نوع العمل.")
     fields = {name: " ".join(form.get(name, "").replace("|", "/").split()) for name in ("name", "work", "price", "deposit", "due", "phone")}
+    if form["kind"] in board.FREE_KINDS:
+        shop = form["kind"] == "للمطبعة"
+        text = " | ".join(filter(None, ("بدون سعر" if shop else "تصليح", SHOP if shop else fields["name"], fields["work"], fields["due"],
+                                        "" if shop else fields["phone"])))
+        if not fields["work"] or not shop and not fields["name"]:
+            raise ValueError("اكتب الاسم وتفاصيل العمل.")
+        return save_site_order(site, text, event_key, phone)
     if fields["phone"] and not parse_phone(fields["phone"]):
         raise ValueError("اكتب رقم الهاتف هكذا: 0501234567")
     if form["kind"] != board.KINDS[-1]:
         fields["work"] = f"{form['kind']}: {fields['work']}"
     text = " | ".join(filter(None, ("طلب جديد", fields["name"], fields["work"], fields["price"],
                                     fields["deposit"] and f"عربون {fields['deposit']}", fields["due"], fields["phone"])))
+    return save_site_order(site, text, event_key, phone)
+
+
+def save_site_order(site, text, event_key, phone):
     if site.manager:
         return ledger_reply({"type": "text", "text": text}, event_key, phone)[0]
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
@@ -745,12 +758,21 @@ def site_new_order(site, form, event_key, phone):
 
 
 def site_task(site, form, event_key, phone):
-    """Add the shop's own work to the list, or take finished work off it, as the WhatsApp wording does."""
+    """Take finished work off the list as the WhatsApp wording does, or turn it into an order card without a price."""
+    if site.manager and re.fullmatch(r"\d{1,6}", form.get("move", "")):
+        ledger, task = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]), site.view["tasks"].get(int(form["move"]))
+        if task is None and event_key + "-moved" not in site.view["results"]:
+            raise ValueError("هذا الشغل ليس في القائمة الآن.")
+        task = task or next(entry for entry in site.entries if entry.key == event_key + "-moved")
+        name = " ".join(form.get("customer", "").replace("|", "/").split())
+        text = " | ".join(filter(None, ("تصليح" if name else "بدون سعر", name or SHOP, task_parts(task)[1].replace("|", "/"), task.due)))
+        reply = save_site_order(site, text, event_key, phone)
+        saved = {entry.key for entry in ledger.read()}
+        if event_key in saved and event_key + "-moved" not in saved:
+            ledger.append(Entry(event_key + "-moved", site.today, "task_moved", task.name, 0, task.detail, "", phone))
+        return reply
     if re.fullmatch(r"\d{1,6}", form.get("done", "")) and int(form["done"]) in dict(site.tasks()):
         text = f"خلص شغل {form['done']}"
-    elif form.get("text") and site.manager:
-        due = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)", form.get("due", ""))
-        text = f"شغل: {' '.join(form['text'].split())}" + (f" {due[3]}/{due[2]}/{due[1]}" if due else "")
     else:
         raise ValueError("هذا الشغل ليس في القائمة الآن.")
     return task_reply(text, normalize_name(text), sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]), event_key, phone, site.today, normalize_name)

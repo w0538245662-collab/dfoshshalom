@@ -26,7 +26,11 @@ OPERATIONS = {
     "تسجيل سعر": "price",
     "موعد دفع": "promise",
     "رقم": "phone",
+    "تصليح": "repair",
+    "بدون سعر": "free",
 }
+SHOP = "المطبعة"  # the name on orders for the shop's own work
+REPAIR = "تصليح: "  # how the work of a repair starts
 DELIVERED, CANCELLED = "تم التسليم", "ملغي"
 JOB_STATUSES = ("جديد", "تصميم", "تنفيذ", "طباعة", "تحضير", "جاهز", "تركيب", DELIVERED, CANCELLED)
 # An "order" is a numbered card, stored as detail "number | work"; its price is charged to the
@@ -116,6 +120,20 @@ def order_work(job):
     return match[2] if match else job.detail
 
 
+def free(job):
+    """An order without a price: a repair, or the shop's own work. It never changes a balance."""
+    return job.kind == "order" and not job.amount
+
+
+def free_text(job):
+    return "تصليح بدون دفع" if order_work(job).startswith(REPAIR) else "بدون دفع"
+
+
+def first_stage(job):
+    """Every new order goes to the designer first, except a repair."""
+    return "تنفيذ" if free(job) and order_work(job).startswith(REPAIR) else "تصميم"
+
+
 def order_label(job):
     number = order_number(job)
     return f"طلب {number}: {order_work(job)}" if number else job.detail
@@ -173,6 +191,11 @@ def parse_command(text, normalize):
         return kind, name, 0, phone, "", False, 0
     if kind == "promise" and len(parts) in {3, 4}:
         return kind, name, 0, (parts[3:] or [""])[0][:500], parse_due(parts[2]), False, 0
+    if kind in {"repair", "free"} and 3 <= len(parts) <= 5 and 1 <= len(parts[2]) <= 480:
+        due, phone = "", ""
+        for extra in filter(None, parts[3:]):
+            phone, due = (parse_phone(extra), due) if parse_phone(extra) else (phone, parse_due(extra))
+        return "order", name, 0, (REPAIR if kind == "repair" else "") + parts[2], due, False, 0, phone
     if kind == "order" and 4 <= len(parts) <= 7 and 1 <= len(parts[2]) <= 500:
         amount, due, deposit, phone = parse_amount(parts[3]), "", 0, ""
         for extra in filter(None, parts[4:]):
@@ -238,8 +261,7 @@ def project(entries, normalize):
             checks.append(entry)
         if entry.kind in {"job", "order"}:
             jobs.append(entry)
-            # Every new order goes to the designer first.
-            statuses[entry.key] = "تصميم" if entry.kind == "order" else JOB_STATUSES[0]
+            statuses[entry.key] = first_stage(entry) if entry.kind == "order" else JOB_STATUSES[0]
             history[entry.key] = [(statuses[entry.key], entry.day)]
             if entry.kind == "order":
                 dues[entry.key] = entry.amount
@@ -276,7 +298,7 @@ def project(entries, normalize):
             prices[key] = entry
         if entry.kind == "task":
             tasks[task_parts(entry)[0]] = entry
-        if entry.kind == "task_done":
+        if entry.kind in {"task_done", "task_moved"}:
             tasks.pop(task_parts(entry)[0], None)
         if entry.kind == "promise":
             promises[key] = entry
@@ -298,6 +320,8 @@ def project(entries, normalize):
                              + (f" المقبوض سابقًا على الطلب: {paid:,} ₪." if paid else ""))
             elif dues[job.key]:
                 notes.append(f"الباقي على الطلب {number}: {dues[job.key]:,} ₪.")
+            elif free(job):
+                notes += [f"الطلب {number} مغلق."] if statuses[job.key] == DELIVERED else []
             elif statuses[job.key] == DELIVERED:
                 notes.append(f"الطلب {number} مغلق: تم التسليم والدفع بالكامل.")
             else:
@@ -320,7 +344,7 @@ def open_jobs(view):
 
 def job_line(job, view):
     due = view["dues"].get(job.key)
-    return (f"{job.name} — {order_label(job)} — {job.amount:,} ₪ — الحالة: {view['statuses'][job.key]}"
+    return (f"{job.name} — {order_label(job)} — {free_text(job) if free(job) else f'{job.amount:,} ₪'} — الحالة: {view['statuses'][job.key]}"
             + (f" — التسليم {job.due}" if job.due else "")
             + (f" — الباقي {due:,} ₪" if due else "")
             + (f" — عند {view['handlers'][job.key]}" if job.key in view["handlers"] else ""))
@@ -332,8 +356,11 @@ def describe(entry, result):
     amount = entry.amount
     note = f" {note}" if note else ""
     if entry.kind == "order":
-        text = (f"فُتح طلب رقم {order_number(entry)} — {name}: {order_work(entry)} — السعر {amount:,} ₪"
+        text = (f"فُتح طلب رقم {order_number(entry)} — {name}: {order_work(entry)} — "
+                + ("بدون دفع" if free(entry) else f"السعر {amount:,} ₪")
                 + (f" — التسليم {entry.due}" if entry.due else ""))
+        if free(entry):
+            return f"{text}. المرحلة: {first_stage(entry)}. لا يتغير حساب الزبون."
         return f"{text}. المرحلة: تصميم. الرصيد على الزبون: {balance:,} ₪."
     if entry.kind == "receipt":
         text = (f"{name} — الرصيد قبل القبض: {previous:,} ₪. "
@@ -373,6 +400,8 @@ def describe(entry, result):
     if entry.kind == "promise":
         return (f"{name} — موعد الدفع: {entry.due}" + (f" — السبب: {entry.detail}" if entry.detail else "")
                 + f". الرصيد المتبقي {balance:,} ₪.")
+    if entry.kind == "task_moved":
+        return f"شغل {task_parts(entry)[0]} صار بطاقة طلب: {task_parts(entry)[1]}"
     if entry.kind in {"task", "task_done"}:
         number, text = task_parts(entry)
         return (f"شغل {number} خلص: {text}" if entry.kind == "task_done" else

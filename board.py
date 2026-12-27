@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from html import escape
 from urllib.parse import quote
 
-from ledger import CANCELLED, DELIVERED, describe, former_customers, is_open, order_number, order_work, task_parts
+from ledger import CANCELLED, DELIVERED, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, order_work, task_parts
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -32,14 +32,15 @@ NEXT = {
 BUTTONS = {"طباعة": "إلى الطباعة", "تحضير": "إلى التحضير", "تركيب": "إلى التركيب", "جاهز": "جاهز للاستلام"}
 FINISHED = {"تصميم": "انتهى التصميم", "طباعة": "انتهت الطباعة", "تحضير": "انتهى التحضير"}
 TITLES = {"تنفيذ": "عند العمال، قبل الطباعة أو التحضير", "جاهز": "جاهز للاستلام", DELIVERED: "بانتظار الدفع"}
-KINDS = ("قارمة", "طباعة ورقية", "ملصقات", "شيء آخر")  # the last one is described in the details
+KINDS = ("قارمة", "طباعة ورقية", "ملصقات", "تصليح", "للمطبعة", "شيء آخر")  # the last one is described in the details
+FREE_KINDS = {"تصليح": "تصليح، بدون سعر", "للمطبعة": "شغل للمطبعة نفسها"}
 PICKED_UP = ("طباعة ورقية", "ملصقات", "ملابس")  # usually collected at the shop, not installed
 COLORS = {"تصميم": "#6a3fa0", "تنفيذ": "#1c4587", "طباعة": "#1c4587", "تحضير": "#8a5300", "جاهز": "#17694a", "تركيب": "#0b6472",
           DELIVERED: "#b3261e"}
 READY_WARNING = "ستصل رسالة واتساب إلى الزبون بأن طلبه جاهز. هل تريد المتابعة؟"
 STYLE = """
 :root{--ink:#17233a;--soft:#5b6880;--line:#dde3ec;--paper:#fff;--ground:#f3f5f9;--brand:#1c4587;--late:#b3261e;--soon:#8a5300;--good:#17694a}
-*{box-sizing:border-box}
+*{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;background:var(--ground);color:var(--ink);font:16px/1.6 "Segoe UI",Tahoma,Arial,sans-serif}
 header{background:var(--brand);color:#fff}
 header div,main{max-width:1000px;margin:auto;padding:12px 16px}
@@ -125,7 +126,13 @@ document.addEventListener('submit',function(e){
 var about=document.getElementById('about');
 if(about){
   var usual=about.textContent,kinds=document.querySelectorAll('input[name=kind]'),other=kinds[kinds.length-1];
-  var tell=function(){about.textContent=other.checked?'ما هو العمل؟ اكتبه بالتفصيل مع المقاس والعدد':usual};
+  var tell=function(){
+    var kind=(document.querySelector('input[name=kind]:checked')||{}).value,shop=kind==='للمطبعة',none=shop||kind==='تصليح';
+    about.textContent=other.checked||shop?'ما هو العمل؟ اكتبه بالتفصيل مع المقاس والعدد':none?'ما الذي يحتاج إلى تصليح أو تعديل؟':usual;
+    document.getElementById('money').hidden=none;document.querySelector('input[name=price]').required=!none;
+    document.getElementById('who').hidden=shop;document.querySelector('input[name=name]').required=!shop;
+    document.getElementById('call').hidden=shop;
+  };
   kinds.forEach(function(k){k.addEventListener('change',function(){tell();if(other.checked)document.querySelector('textarea[name=work]').focus()})});
   tell();
 }
@@ -237,7 +244,7 @@ class Site:
 
     def warning(self, job):
         """What to confirm before "ready", which tells the customer unless they are from before these messages."""
-        return "" if self.normalize(job.name) in self.former else READY_WARNING
+        return "" if self.normalize(job.name) in self.former | {self.normalize(SHOP)} else READY_WARNING
 
     def visible(self, job):
         return self.manager or is_open(job, self.view) and self.holds(job)
@@ -303,17 +310,23 @@ class Site:
     def task_section(self, tasks):
         cards = "".join(
             f'<div class="card"><b>شغل {number}</b><div>{escape(task_parts(task)[1])}</div><div class="facts">{self.when(task.due)}</div><div class="go">'
-            + self.form("/site/task", f'<button name="done" value="{number}" data-confirm="شغل {number}: خلص؟">خلص</button>') + "</div></div>"
+            + self.form("/site/task", f'<button name="done" value="{number}" data-confirm="شغل {number}: خلص؟">خلص</button>') + "</div>"
+            + (("<details><summary>اجعله بطاقة طلب</summary>" + self.form("/site/task", (
+                '<label>اسم الزبون إذا كان تصليحًا له. اتركه فارغًا إذا كان الشغل للمطبعة نفسها'
+                '<input name="customer" maxlength="120" list="names"></label>'
+                f'<button class="plain" name="move" value="{number}">افتح البطاقة</button>')) + "</details>") if self.manager else "") + "</div>"
             for number, task in tasks)
-        add = "<details><summary>إضافة شغل للمطبعة، بدون زبون</summary><div class=box>" + self.form("/site/task", (
-            '<label>ما هو الشغل؟ اكتب معه اسم المسؤول عنه<input name="text" required maxlength="280"></label>'
-            '<div class="row"><label>الموعد، إن وُجد<input type="date" name="due"></label><button>إضافة</button></div>')) + "</div></details>"
-        return (f'<h2 id="tasks">شغل المطبعة <span>({len(tasks)})</span></h2><div class="grid">{cards}</div>' if tasks else "") + (
-            add if self.manager else "")
+        known = f'<datalist id="names">{self.known_names()}</datalist>' if self.manager else ""
+        return f'<h2 id="tasks">أعمال أخرى بدون طلب <span>({len(tasks)})</span></h2><div class="grid">{cards}</div>{known}' if tasks else ""
+
+    def known_names(self):
+        return "".join(f'<option value="{escape(name)}">' for name, _ in self.view["balances"].values())
 
     def payment(self, job):
         """Whether the customer paid, and when the rest is expected."""
         due = self.view["dues"].get(job.key, 0)
+        if free(job):
+            return [f'<span class="good">{free_text(job)}</span>']
         if not due:
             return ['<span class="good">مدفوع كاملًا</span>']
         paid, promise = job.amount - due, self.view["promises"].get(self.normalize(job.name))
@@ -344,8 +357,8 @@ class Site:
         else:
             step = self.following(job)[0]
             actions = self.form(path, f'<input type="hidden" name="back" value="{self.back}">'
-                                f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(stage, step)}؟{" " + self.warning(job) if step == "جاهز" else ""}">'
-                                f"{self.button(stage, step)}</button>") + f'<a class="act" href="{path}">فتح</a>'
+                                f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(job, step)}؟{" " + self.warning(job) if step == "جاهز" else ""}">'
+                                f"{self.button(job, step)}</button>") + f'<a class="act" href="{path}">فتح</a>'
         give = self.transfer(job, back=True)
         return (f'<div class="card"><a class="open" href="{path}">{inner}</a><div class="go">{actions}</div>'
                 + (f"<details><summary>تحويل إلى شخص آخر</summary>{give}</details>" if give else "") + "</div>")
@@ -357,6 +370,8 @@ class Site:
             steps = ("تحضير", "طباعة", *steps[2:])
         if self.view["statuses"][job.key] == "طباعة" and order_work(job).startswith(PICKED_UP):
             steps = ("جاهز", "تركيب", "تحضير")
+        if free(job) and DELIVERED not in steps:  # it can simply be finished, from any stage
+            steps = (DELIVERED, *steps) if order_work(job).startswith(REPAIR) else (*steps, DELIVERED)
         return steps
 
     def board(self, mine=False):
@@ -372,7 +387,7 @@ class Site:
         if own and not mine:
             tiles.append(f'<a href="/site/mine" style="background:#17233a"><strong>{len(own)}</strong>في مسؤوليتي</a>')
         if tasks:
-            tiles.append(f'<a href="#tasks" style="background:#4a5568"><strong>{len(tasks)}</strong>شغل المطبعة</a>')
+            tiles.append(f'<a href="#tasks" style="background:#4a5568"><strong>{len(tasks)}</strong>أعمال أخرى</a>')
         stages = [*STAGES, *sorted({self.view["statuses"][job.key] for job in jobs} - set(STAGES))]
         for index, stage in enumerate(stages):
             chosen = [job for job in jobs if self.view["statuses"][job.key] == stage]
@@ -395,15 +410,15 @@ class Site:
         passed = {name for name, _ in self.view["history"][job.key]}
         steps = "".join(
             f'<li class="{"now" if name == stage and opened else "past" if name in passed else ""}">{escape(name)}</li>'
-            for name in ("تصميم", "طباعة", "تحضير", "تركيب", DELIVERED) + ((stage,) if stage in {"تنفيذ", "جاهز"} else ()))
-        steps += f'<li class="{"past" if not due and stage != CANCELLED else "now" if stage == DELIVERED else ""}">الدفع</li>'
+            for name in (("تصميم",) if first_stage(job) == "تصميم" or "تصميم" in passed else ()) + ("طباعة", "تحضير", "تركيب", DELIVERED) + ((stage,) if stage in {"تنفيذ", "جاهز"} else ()))
+        steps += "" if free(job) else f'<li class="{"past" if not due and stage != CANCELLED else "now" if stage == DELIVERED else ""}">الدفع</li>'
         phone = self.view["phones"].get(self.normalize(job.name))
         facts = [("الزبون", escape(job.name)),
                  ("الهاتف", f'<a href="tel:0{phone[4:]}" dir="ltr">0{phone[4:]}</a>' if phone else "غير مسجّل"),
                  ("الشغل", escape(order_work(job))), ("عند", escape(self.who(job)) if opened else "—"),
                  ("التسليم", self.due(job).replace("التسليم ", "") or day_text(job.due) or "—")]
         if money:
-            facts += [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
+            facts += [] if free(job) else [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
             facts.append(("الدفع", "<br>".join(self.payment(job))))
         parts = [f"<h1>طلب {number} — {escape(job.name)}</h1>"]
         handed = self.handed(job) if opened else None
@@ -411,12 +426,12 @@ class Site:
             parts.append(f'<p class="empty" data-seen="{escape(handed.key)}">في مسؤوليتك. حوّله إليك {escape(self.person(handed.source))} في {day_text(handed.day)}.</p>')
         parts.append("<p>هذا الطلب ملغي.</p>" if stage == CANCELLED else f'<ul class="steps">{steps}</ul>')
         if not opened and stage != CANCELLED:
-            parts.append("<p>هذا الطلب مغلق: تم التسليم والدفع بالكامل.</p>")
+            parts.append("<p>هذا الطلب مغلق.</p>" if free(job) else "<p>هذا الطلب مغلق: تم التسليم والدفع بالكامل.</p>")
         parts.append('<div class="box"><dl>' + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in facts) + "</dl></div>")
         if opened and stage != DELIVERED:
             buttons = "".join(
                 f'<button name="stage" value="{escape(name)}"{"" if index == 0 else " class=plain"}'
-                + (f' data-confirm="{self.warning(job)}"' if name == "جاهز" else "") + f">{self.button(stage, name)}</button>"
+                + (f' data-confirm="{self.warning(job)}"' if name == "جاهز" else "") + f">{self.button(job, name)}</button>"
                 for index, name in enumerate(self.following(job)))
             parts.append(f'<div class="box"><h2>المرحلة التالية</h2>{self.form(path, f'<div class="row big">{buttons}</div>')}</div>')
         if opened and due and money and stage == "تركيب":
@@ -446,9 +461,9 @@ class Site:
             f"<li>{escape(line)}</li>" for line in self.timeline(job, money)) + "</ul></div>")
         return self.page(f"طلب {number}", "".join(parts))
 
-    @staticmethod
-    def button(stage, name):
-        return ("تم التركيب" if stage == "تركيب" else "استلمه الزبون") if name == DELIVERED else (
+    def button(self, job, name):
+        stage = self.view["statuses"][job.key]
+        return ("تم التركيب" if stage == "تركيب" else "خلص الشغل" if free(job) else "استلمه الزبون") if name == DELIVERED else (
             f"{FINISHED[stage]}، {BUTTONS[name]}" if stage in FINISHED else BUTTONS[name])
 
     def changes(self, job, path, stage):
@@ -479,7 +494,7 @@ class Site:
                 continue
             text = None
             if entry.key == job.key:
-                text = "فُتح الطلب، والمرحلة: تصميم"
+                text = f"فُتح الطلب، والمرحلة: {first_stage(job)}"
             elif entry.kind == "status" and entry.detail.partition(" | ")[2] == job.detail:
                 text = f"المرحلة: {entry.detail.partition(' | ')[0]}"
             elif entry.kind == "handler" and entry.detail.split(" | ", 2)[2] == job.detail:
@@ -496,19 +511,19 @@ class Site:
 
     def new_page(self, values=None):
         values = {name: escape(text) for name, text in (values or {}).items()}
-        known = "".join(f'<option value="{escape(name)}">' for name, _ in self.view["balances"].values()) if self.manager else ""
+        known = self.known_names() if self.manager else ""
         kinds = "".join(f'<label><input type="radio" name="kind" value="{kind}" required{" checked" if values.get("kind") == kind else ""}>'
-                        f"<span>{kind}</span></label>" for kind in KINDS)
+                        f"<span>{FREE_KINDS.get(kind, kind)}</span></label>" for kind in KINDS)
         body = "<h1>طلب جديد</h1><p class=empty>إذا كان الزبون جديدًا، يُسجَّل وحده مع طلبه.</p><div class=box>" + self.form("/site/new", f"""<input type="hidden" name="back" value="1">
-<label>اسم الزبون الكامل<input name="name" required minlength="2" maxlength="120" list="names" value="{values.get("name", "")}"></label>
-<datalist id="names">{known}</datalist>
 <fieldset><legend>نوع العمل</legend><div class="kinds">{kinds}</div></fieldset>
+<label id="who">اسم الزبون الكامل<input name="name" required minlength="2" maxlength="120" list="names" value="{values.get("name", "")}"></label>
+<datalist id="names">{known}</datalist>
 <label><span id="about">التفاصيل: المقاس والعدد والنوع</span><textarea name="work" rows="3" required maxlength="450">{values.get("work", "")}</textarea></label>
-<div class="row"><label>السعر بالشيكل<input name="price" inputmode="numeric" required value="{values.get("price", "")}"></label>
-<label>العربون، إن دُفع<input name="deposit" inputmode="numeric" value="{values.get("deposit", "")}"></label></div><br>
+<div id="money"><div class="row"><label>السعر بالشيكل<input name="price" inputmode="numeric" required value="{values.get("price", "")}"></label>
+<label>العربون، إن دُفع<input name="deposit" inputmode="numeric" value="{values.get("deposit", "")}"></label></div><br></div>
 <div class="row"><label>موعد التسليم<input type="date" name="due" value="{values.get("due", "")}"></label>
-<label>هاتف الزبون<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label></div><br>
-<button>فتح الطلب</button>""") + '</div><p class="empty">يظهر الطلب مباشرة في الطلبات الجارية عند المصمم، وتصله رسالة واتساب بالتفاصيل. الزبون الجديد تصله رسالة ترحيب بأن العمل بدأ، إذا كتبت رقم هاتفه.</p>'
+<label id="call">هاتف الزبون<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label></div><br>
+<button>فتح الطلب</button>""") + '</div><p class="empty">يظهر الطلب مباشرة في الطلبات الجارية عند المصمم، وتصله رسالة واتساب بالتفاصيل. الزبون الجديد تصله رسالة ترحيب بأن العمل بدأ، إذا كتبت رقم هاتفه. التصليح يذهب مباشرة إلى التنفيذ، ولا يتغير حساب الزبون.</p>'
         return self.page("طلب جديد", body, "/site/new")
 
     def chat_page(self, rows, busy=False):

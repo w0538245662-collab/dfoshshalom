@@ -10,7 +10,7 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import (JOB_STATUSES, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, task_parts)
+from ledger import (JOB_STATUSES, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, task_parts)
 from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
@@ -23,7 +23,7 @@ CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "order"}
 KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
-    "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
+    "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -40,7 +40,7 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - السؤال ليس معلومة للحفظ. «فلان دفع 100؟» سؤال، و«فلان دفع 100» معلومة.
 - save_record للزبائن والديون والمقبوضات والشيكات المستلمة والأسعار. open_order لفتح بطاقة طلب شغل جديد. add_product لصنف جديد في المنيو. set_job_status لنقل الطلب بين المراحل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. set_payment_date لموعد وعد به زبون عليه دين، مع سبب التأخير إن ذُكر. save_note لأي معلومة أخرى مفيدة، مثل توضيح أن اسمين لجهة واحدة.
 - كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
-- شغل مطلوب ليس طلبًا مدفوعًا لزبون، مثل تصليح أو تعديل لشغل سابق أو شغل للمطبعة نفسها، أضفه إلى قائمة الشغل بـ add_task، كل شغل وحده، ولا تحفظه كملاحظة. اذكر في الوصف الزبون ومن سيعمله إن ذُكرا. يظهر كل صباح في التقرير حتى ينتهي، وعندها finish_task. قائمة الشغل تعني الطلبات المفتوحة وهذا الشغل معًا.
+- شغل بلا سعر هو أيضًا طلب له رقم: افتحه بـ open_free_order. التصليح أو التعديل لشغل سابق لزبون: repair=true واسم الزبون، ويذهب إلى التنفيذ. شغل للمطبعة نفسها، مثل تصميم باب المطبعة: repair=false والاسم «المطبعة»، ويبدأ عند المصمم. لا يتغير حساب أحد، ولا تسأل عن السعر. إذا كان شغلًا جديدًا لزبون ولم يُذكر سعره فهو ليس من هذا النوع، فاسأل عن السعر. add_task فقط لمهمة ليست تصليحًا ولا تصميمًا ولا إنتاجًا، مثل شراء مواد، وعند انتهائها finish_task. لا تحفظ شغلًا مطلوبًا كملاحظة. قائمة الشغل تعني الطلبات المفتوحة وهذه المهام معًا.
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده، ويرسل للزبون الجديد مع أول طلب ترحيبًا بأن العمل بدأ إذا كان رقمه مسجّلًا، فلا ترسل ذلك بنفسك. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز والمبلغ المتفق عليه. الزبائن المسجّلون قبل 27/12/2026 لا تصلهم رسائل تلقائية. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
 - مراحل الطلب: تصميم (عند المصمم)، ثم طباعة، أو تحضير إذا كان الشغل قارمة أو يحتاج تجهيزًا، ثم تركيب (بانتظار التركيب عند الزبون)، ثم تم التسليم (ومنه تم التركيب). «تنفيذ» عند العمال بدون تحديد طباعة أو تحضير. «جاهز» فقط لشغل يستلمه الزبون بنفسه. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة.
 - كل طلب يتابعه شخص حتى يُدفع كل المبلغ. لتحويله إلى شخص آخر transfer_order، ولتغيير موعد التسليم set_delivery_date. «الطلب مغلق» تعني أنه سُلّم ودُفع كاملًا: سجّل الباقي كمقبوض عليه ثم «تم التسليم». وإذا دفع الزبون كل الباقي وكان الطلب بعد مرحلة التصميم فسجّل المقبوض ثم «تم التسليم» أيضًا.
@@ -86,6 +86,14 @@ TOOLS = [
         "price": {"type": "integer", "description": "السعر الكامل بالشيكل"},
         "deposit": {"type": "integer", "description": "العربون المقبوض الآن، أو 0"},
         "due": {**TEXT, "description": "موعد التسليم YYYY-MM-DD، أو نص فارغ"},
+        "new_customer": {"type": "boolean",
+                         "description": "true فقط إذا صرّح المسؤول أنه زبون جديد أو أكّد ذلك"},
+    }),
+    tool("open_free_order", "يفتح بطاقة طلب بلا سعر: تصليح لزبون، أو شغل للمطبعة نفسها. لا يغيّر أي رصيد.", {
+        "name": {**TEXT, "description": "اسم الزبون الكامل كما هو مسجّل، أو «المطبعة» لشغل المطبعة نفسها"},
+        "work": {**TEXT, "description": "وصف الشغل، ومن سيعمله إن ذُكر"},
+        "repair": {"type": "boolean", "description": "true لتصليح أو تعديل شغل سابق لزبون"},
+        "due": {**TEXT, "description": "الموعد YYYY-MM-DD، أو نص فارغ"},
         "new_customer": {"type": "boolean",
                          "description": "true فقط إذا صرّح المسؤول أنه زبون جديد أو أكّد ذلك"},
     }),
@@ -137,7 +145,7 @@ TOOLS = [
         "name": {**TEXT, "description": "اسم المستلم كما هو مسجّل"},
         "text": {**TEXT, "description": "نص الرسالة كما ستصل إلى المستلم"},
     }),
-    tool("add_task", "يضيف شغلًا بلا طلب إلى قائمة الشغل اليومية: تصليح، تعديل، أو شغل للمطبعة نفسها.", {
+    tool("add_task", "يضيف مهمة ليست طلبًا إلى قائمة الشغل اليومية، مثل شراء مواد.", {
         "text": {**TEXT, "description": "وصف الشغل باختصار، مع اسم الزبون ومن سيعمله إن ذُكرا"},
         "due": {**TEXT, "description": "الموعد YYYY-MM-DD، أو نص فارغ"},
     }),
@@ -277,17 +285,27 @@ class Session:
         return job
 
     def open_order(self, name, work, price, deposit, due, new_customer):
-        name = clean(name, 2, 120, "الاسم")
         work = clean(work, 1, 500, "وصف الشغل")
         check_amount(price)
         check_amount(deposit, 0)
+        return self.new_order(name, work, price, deposit, due, new_customer)
+
+    def open_free_order(self, name, work, repair, due, new_customer):
+        work = clean(work, 1, 480, "وصف الشغل")
+        shop = self.normalize(name) == self.normalize(SHOP)
+        if repair and not shop:
+            work = REPAIR + work.removeprefix(REPAIR)
+        return self.new_order(SHOP if shop else name, work, 0, 0, due, new_customer)
+
+    def new_order(self, name, work, price, deposit, due, new_customer):
+        name = clean(name, 2, 120, "الاسم")
         due = self.due_date(due)
         key = self.key("order", self.normalize(name), work, price, deposit, due)
         entries = self.ledger.read()
         view = project(entries, self.normalize)
         rows = [entry for entry in entries if entry.key in {key, key + "+deposit"}]
         if not rows:
-            name = self.customer(view, name, new_customer)
+            name = name if name == SHOP else self.customer(view, name, new_customer)
             rows = order_entries(key, self.day, name, price, work, deposit, due, self.sender, view)
             self.ledger.append(*rows)
             view = project(self.ledger.read(), self.normalize)
@@ -520,7 +538,7 @@ class Session:
     def run(self, block):
         handlers = {"save_record": self.save_record, "set_balance": self.set_balance,
                     "set_job_status": self.set_job_status, "transfer_order": self.transfer_order,
-                    "set_delivery_date": self.set_delivery_date, "open_order": self.open_order,
+                    "set_delivery_date": self.set_delivery_date, "open_order": self.open_order, "open_free_order": self.open_free_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
                     "update_stock": self.update_stock,
                     "add_product": self.add_product, "save_note": self.save_note,

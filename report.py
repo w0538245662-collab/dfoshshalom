@@ -3,7 +3,7 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CANCELLED, DELIVERED, is_open, order_label, order_number, order_work, task_parts
+from ledger import CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, task_parts
 from orders import pending, work_lines
 
 REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
@@ -169,7 +169,7 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
         if status[job.key] == CANCELLED:
             moved.append(label + "أُلغي")
         elif not is_open(job, view):
-            moved.append(label + ("مغلق: تم التسليم والدفع بالكامل" if job.kind == "order" else DELIVERED))
+            moved.append(label + ("خلص، بدون دفع" if free(job) else "مغلق: تم التسليم والدفع بالكامل" if job.kind == "order" else DELIVERED))
         else:
             moved.append(label + f"وصل إلى: {status[job.key]}")
         if recorded.get((job.name, job.detail)):
@@ -180,7 +180,7 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
             by = person(entry.source)
             moved.append(f"• شغل {task_parts(entry)[0]}: {short(task_parts(entry)[1])} — خلص" + (f" — سجّله {by}" if by else ""))
 
-    new = [f"• {short(order_label(job))} — {job.name} — {job.amount:,} ₪"
+    new = [f"• {short(order_label(job))} — {job.name} — " + (free_text(job) if free(job) else f"{job.amount:,} ₪")
            for job in view["jobs"] if job.day == now]
     received = money("receipt")
     total = sum(entry.amount for entry in saved if entry.kind == "receipt")
@@ -244,6 +244,6 @@ def orders_page(entries, view, today, who, normalize):
                       key=lambda job: (not pending(job, view), job.due or "9999", order_number(job) or 0)):
         phone = view["phones"].get(normalize(job.name))
         rows.append([order_number(job) or "", job.name, order_work(job), view["statuses"][job.key], who(job),
-                     job.due, alert(job), job.amount, view["dues"].get(job.key, ""),
+                     job.due, alert(job), *(("بدون دفع", "") if free(job) else (job.amount, view["dues"].get(job.key, ""))),
                      f"0{phone[4:]}" if phone else "", job.day, view["updates"].get(job.key, job.day), details(job)])
     return rows
