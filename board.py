@@ -259,6 +259,20 @@ class Site:
     def work(self, job):
         return without_money(order_work(job)) if self.crew else order_work(job)
 
+    def todo(self, job):
+        """What a worker has to do now with an order they hold."""
+        sign, stage = "قارمة" in order_work(job), self.view["statuses"][job.key]
+        make = "صنع القارمة وتجهيزها" if sign else "تجهيز الشغل"
+        return ("التصليح أو التعديل المكتوب" if order_work(job).startswith(REPAIR) and stage != "تركيب" else
+                {"طباعة": f"متابعة الطباعة، ثم {make}", "جاهز": "تسليم الشغل للزبون",
+                 "تركيب": "تركيب القارمة عند الزبون" if sign else "التركيب عند الزبون"}.get(stage, make))
+
+    def coming(self):
+        """The signs still being designed, for a worker to know what is next. Nothing to press, and no money."""
+        jobs = [job for job in self.view["jobs"] if order_number(job) and is_open(job, self.view)
+                and self.view["statuses"][job.key] == "تصميم" and "قارمة" in order_work(job) and not self.holds(job)]
+        return sorted(jobs, key=lambda job: (job.due or "9999", order_number(job)))
+
     def page(self, title, body, current=""):
         links = [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد")]) + [
                  ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
@@ -351,6 +365,7 @@ class Site:
     def card(self, job):
         number = order_number(job)
         inner = (f"<b>{escape(f'{number} — ' if number else '')}{escape(job.name)}</b><p>{escape(self.work(job))}</p>"
+                 + (f"<div><strong>المطلوب منك:</strong> {self.todo(job)}</div>" if self.crew else "") +
                  f'<div class="facts"><span>عند {escape(self.who(job))}</span>{self.due(job)}'
                  + "</div>" + (f'<div class="facts">{"".join(self.payment(job))}</div>' if number and self.money(job) else ""))
         if not number:
@@ -401,8 +416,16 @@ class Site:
                              f"<strong>{len(chosen)}</strong>{escape(name)}</a>")
                 parts.append(f'<h2 id="s{index}">{escape(TITLES.get(stage, stage))} <span>({len(chosen)})</span></h2>'
                              f'<div class="grid">{"".join(map(self.card, chosen))}</div>')
+        coming = self.coming() if self.crew else []
+        if coming:
+            tiles.append(f'<a href="#coming" style="background:{COLORS["تصميم"]}"><strong>{len(coming)}</strong>قادم من التصميم</a>')
+            parts.append(f'<h2 id="coming">قادم من التصميم <span>({len(coming)})</span></h2>'
+                         '<p class="empty">للعلم فقط. يصلك إشعار عندما يُحوَّل الطلب إليك.</p><div class="grid">' + "".join(
+                             f'<div class="card"><b>{order_number(job)} — {escape(job.name)}</b><p>{escape(self.work(job))}</p>'
+                             f'<div class="facts"><span>في التصميم عند {escape(self.who(job))}</span>{self.due(job)}</div></div>'
+                             for job in coming) + "</div>")
         if not jobs and not tasks:
-            parts.append(f'<p class="empty">{"لا يوجد شغل عندك الآن." if mine else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>')
+            parts.insert(0, f'<p class="empty">{"لا يوجد شغل عندك الآن." if mine else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>')
         title = "الطلبات التي في مسؤوليتي" if mine else "الطلبات الجارية"
         head = f'<h1>{title}: {len(jobs)}</h1>{self.news(own)}<nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
         return self.page(title, head + "".join(parts), "/site/mine" if self.back == "mine" else "/site")
@@ -419,7 +442,7 @@ class Site:
         phone = self.view["phones"].get(self.normalize(job.name))
         facts = [("الزبون", escape(job.name)),
                  ("الهاتف", f'<a href="tel:0{phone[4:]}" dir="ltr">0{phone[4:]}</a>' if phone else "غير مسجّل"),
-                 ("الشغل", escape(self.work(job))), ("عند", escape(self.who(job)) if opened else "—"),
+                 ("الشغل", escape(self.work(job))), *([("المطلوب منك", self.todo(job))] if self.crew and stage != DELIVERED else []), ("عند", escape(self.who(job)) if opened else "—"),
                  ("التسليم", self.due(job).replace("التسليم ", "") or day_text(job.due) or "—")]
         if money:
             facts += [] if free(job) else [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
