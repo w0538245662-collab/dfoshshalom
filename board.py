@@ -32,7 +32,7 @@ NEXT = {
 BUTTONS = {"طباعة": "إلى الطباعة", "تحضير": "إلى التحضير", "تركيب": "إلى التركيب", "جاهز": "جاهز للاستلام"}
 FINISHED = {"تصميم": "انتهى التصميم", "طباعة": "انتهت الطباعة", "تحضير": "انتهى التحضير"}
 TITLES = {"تنفيذ": "عند العمال، قبل الطباعة أو التحضير", "جاهز": "جاهز للاستلام", DELIVERED: "بانتظار الدفع"}
-KINDS = ("قارمة", "طباعة ورقية", "يافطة", "ملصقات", "ملابس", "شغل آخر")
+KINDS = ("قارمة", "طباعة ورقية", "ملصقات", "شيء آخر")  # the last one is described in the details
 PICKED_UP = ("طباعة ورقية", "ملصقات", "ملابس")  # usually collected at the shop, not installed
 COLORS = {"تصميم": "#6a3fa0", "تنفيذ": "#1c4587", "طباعة": "#1c4587", "تحضير": "#8a5300", "جاهز": "#17694a", "تركيب": "#0b6472",
           DELIVERED: "#b3261e"}
@@ -119,6 +119,13 @@ document.addEventListener('submit',function(e){
   if(b&&b.dataset.wait)b.textContent=b.dataset.wait;
   setTimeout(function(){document.querySelectorAll('button').forEach(function(x){x.disabled=true})},0);
 });
+var about=document.getElementById('about');
+if(about){
+  var usual=about.textContent,kinds=document.querySelectorAll('input[name=kind]'),other=kinds[kinds.length-1];
+  var tell=function(){about.textContent=other.checked?'ما هو العمل؟ اكتبه بالتفصيل مع المقاس والعدد':usual};
+  kinds.forEach(function(k){k.addEventListener('change',function(){tell();if(other.checked)document.querySelector('textarea[name=work]').focus()})});
+  tell();
+}
 window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
 var talk=document.querySelector('.chat'),say=document.querySelector('form.say');
 function bubble(who,text){var p=document.createElement('p');p.className=who;p.textContent=text;talk.append(p);scrollTo(0,document.body.scrollHeight);return p}
@@ -410,7 +417,7 @@ class Site:
 <label>اسم الزبون الكامل<input name="name" required minlength="2" maxlength="120" list="names" value="{values.get("name", "")}"></label>
 <datalist id="names">{known}</datalist>
 <fieldset><legend>نوع العمل</legend><div class="kinds">{kinds}</div></fieldset>
-<label>التفاصيل: المقاس والعدد والنوع<textarea name="work" rows="3" required maxlength="450">{values.get("work", "")}</textarea></label>
+<label><span id="about">التفاصيل: المقاس والعدد والنوع</span><textarea name="work" rows="3" required maxlength="450">{values.get("work", "")}</textarea></label>
 <div class="row"><label>السعر بالشيكل<input name="price" inputmode="numeric" required value="{values.get("price", "")}"></label>
 <label>العربون، إن دُفع<input name="deposit" inputmode="numeric" value="{values.get("deposit", "")}"></label></div><br>
 <div class="row"><label>موعد التسليم<input type="date" name="due" value="{values.get("due", "")}"></label>
