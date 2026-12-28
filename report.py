@@ -3,9 +3,10 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, task_parts
+from ledger import CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, task_parts
 from orders import pending, work_lines
 
+SALES_REQUESTS = {"المبيعات", "مبيعات", "مبيعات اليوم", "مبيعات الشهر", "البيع اليومي", "البيع الشهري", "البيع السريع", "كم مبيعات اليوم", "كم مبيعات الشهر", "كم بعنا اليوم", "كم بعنا هذا الشهر"}
 REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
 EVENING_REQUESTS = {"ملخص اليوم", "انجازات اليوم", "شو انجزنا اليوم", "تحديثات اليوم"}
 DAYS_AHEAD = 21
@@ -16,6 +17,16 @@ def whole(value):
     """Read 14000, "14,000" or "-38,000" from a sheet cell; None when it is not a number."""
     match = re.fullmatch(r"(-?)\s*(\d[\d,]*)(?:\.0+)?\s*₪?", str(value).strip().replace("\u200e", ""))
     return int(match[1] + match[2].replace(",", "")) if match else None
+
+
+def sales_text(view, today):
+    """Today's quick sales, and the totals of the day and the month."""
+    now = today.isoformat()
+    sold = [sale for sale in view["sales"] if sale.day == now]
+    lines = [f"• {sale.detail.rpartition(' | ')[0]}: {sale.amount:,} ₪ {sale.detail.rpartition(' | ')[2]}" for sale in sold]
+    lines = [f"و{len(lines) - 30} قبلها"] + lines[-30:] if len(lines) > 30 else lines
+    return (f"*البيع السريع اليوم ({len(sold)}): {sales_total(view, now):,} ₪*\n" + ("\n".join(lines) or "لا يوجد")
+            + f"\n\nمنذ أول الشهر: {sales_total(view, now[:7]):,} ₪")
 
 
 def next_day(today, day):
@@ -100,6 +111,7 @@ def daily_report(ledger, view, today, payables, months, who):
                 and (pending(job, view) or view["dues"].get(job.key) and status[job.key] == DELIVERED)]
     received = sum(row.amount for row in view["receipts"]
                    if row.kind == "receipt" and row.day >= (today - timedelta(days=1)).isoformat())
+    received += sum(sale.amount for sale in view["sales"] if sale.day >= (today - timedelta(days=1)).isoformat())
 
     late = [job for job in working if job.due and job.due < now]
     due_today = [job for job in working if job.due == now]
@@ -121,6 +133,8 @@ def daily_report(ledger, view, today, payables, months, who):
         actions.append("• تسجيل الشغل الجاري كطلبات، ليظهر هنا")
 
     money = [f"المقبوض منذ أمس: {received:,} ₪", f"ديون الزبائن: {sum(item[1] for item in debts.values()):,} ₪"] + bank
+    if sales_total(view, now[:7]):
+        money.insert(1, f"البيع السريع هذا الشهر: {sales_total(view, now[:7]):,} ₪")
     money += [f"• {when.isoformat()} — {name}: {amount:,} ₪" for when, name, amount in soon]
     if soon:
         money.append(f"المطلوب دفعه خلال {DAYS_AHEAD} يومًا: {sum(item[2] for item in soon):,} ₪")
@@ -183,7 +197,10 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     new = [f"• {short(order_label(job))} — {job.name} — " + (free_text(job) if free(job) else f"{job.amount:,} ₪")
            for job in view["jobs"] if job.day == now]
     received = money("receipt")
-    total = sum(entry.amount for entry in saved if entry.kind == "receipt")
+    sold = sales_total(view, now)
+    total = sum(entry.amount for entry in saved if entry.kind == "receipt") + sold
+    if sold:  # first, so that a long list never hides it
+        received.insert(0, f"• بيع سريع ({sum(sale.day == now for sale in view['sales'])}): {sold:,} ₪، ومنذ أول الشهر {sales_total(view, now[:7]):,} ₪")
     updates = [line + " (دين جديد)" for line in money("debt")]
     updates += [line + " (شيك مستلم)" for line in money("check")]
     updates += [f"• {entry.name}: صُحّح الرصيد إلى {entry.amount:,} ₪" for entry in saved if entry.kind == "adjustment"]

@@ -28,7 +28,9 @@ OPERATIONS = {
     "رقم": "phone",
     "تصليح": "repair",
     "بدون سعر": "free",
+    "بيع سريع": "sale",
 }
+QUICK = "زبون سريع"  # the name on a quick sale when none is given
 SHOP = "المطبعة"  # the name on orders for the shop's own work
 REPAIR = "تصليح: "  # how the work of a repair starts
 DELIVERED, CANCELLED = "تم التسليم", "ملغي"
@@ -164,6 +166,26 @@ def order_entries(key, day, name, amount, work, deposit, due, source, view, phon
     return entries
 
 
+def sale_entry(key, day, work, amount, method, name, source):
+    """Work done and paid on the spot. It opens no order and changes no balance."""
+    work, name = (" ".join(text.replace("|", "/").split()) for text in (work, name))
+    if not 2 <= len(work) <= 300:
+        raise ValueError("اكتب ماذا بِيع باختصار.")
+    if name and not 2 <= len(name) <= 120:
+        raise ValueError("اكتب اسم الزبون الكامل، أو اتركه فارغًا.")
+    return Entry(key, day, "sale", name or QUICK, amount, f"{work} | {'تحويل' if 'تحويل' in method else 'كاش'}", "", source)
+
+
+def void_entry(key, day, sale, source):
+    """Takes back a quick sale recorded by mistake; both rows stay in the ledger."""
+    return Entry(key, day, "sale_void", sale.name, sale.amount, f"{sale.key} | {sale.detail}", "", source)
+
+
+def sales_total(view, start):
+    """The quick sales of one day, or of a month when start is "2026-12"."""
+    return sum(sale.amount for sale in view["sales"] if sale.day.startswith(start))
+
+
 def parse_command(text, normalize):
     """Return (kind, name, amount, detail, due, natural payment, deposit[, phone]), or None."""
     parts = [part.strip() for part in text.split("|")]
@@ -177,6 +199,13 @@ def parse_command(text, normalize):
                 raise ValueError("اكتب اسم الزبون الكامل.")
             return ("receipt", name, parse_amount(payment[2]), "", "", True, 0)
         return None
+    if kind == "sale":
+        if not 3 <= len(parts) <= 5:
+            raise ValueError("اكتب: بيع سريع | ماذا بِيع | المبلغ | كاش")
+        method = next((part for part in parts[3:] if normalize(part) in {"كاش", "نقدا", "تحويل"}), "")
+        name = next((part for part in parts[3:] if part and part != method), "")
+        sale = sale_entry("", "", parts[1], parse_amount(parts[2]), method, name, "")
+        return kind, sale.name, sale.amount, sale.detail, "", False, 0
     if len(parts) < 2 or not 2 <= len(parts[1]) <= 120:
         raise ValueError("اكتب الاسم بعد علامة |.")
     name = parts[1]
@@ -226,6 +255,7 @@ def project(entries, normalize):
     given = {}  # order key -> its stage when it was handed to that person
     updates = {}  # order key -> day of the last change
     tasks = {}  # number -> open task
+    sales = {}  # key -> quick sale that was not taken back
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
 
     def settle(name_key, balance):
@@ -300,6 +330,10 @@ def project(entries, normalize):
             tasks[task_parts(entry)[0]] = entry
         if entry.kind in {"task_done", "task_moved"}:
             tasks.pop(task_parts(entry)[0], None)
+        if entry.kind == "sale":
+            sales[entry.key] = entry
+        if entry.kind == "sale_void":
+            sales.pop(entry.detail.partition(" | ")[0], None)
         if entry.kind == "promise":
             promises[key] = entry
             updates.update({job.key: entry.day for job in jobs if normalize(job.name) == key})
@@ -329,7 +363,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks)
+                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()))
 
 
 def is_open(job, view):
@@ -400,6 +434,11 @@ def describe(entry, result):
     if entry.kind == "promise":
         return (f"{name} — موعد الدفع: {entry.due}" + (f" — السبب: {entry.detail}" if entry.detail else "")
                 + f". الرصيد المتبقي {balance:,} ₪.")
+    if entry.kind == "sale":
+        work, _, method = entry.detail.rpartition(" | ")
+        return f"بيع سريع — {work}: {amount:,} ₪ {method}" + ("." if entry.name == QUICK else f" — {entry.name}.")
+    if entry.kind == "sale_void":
+        return f"أُلغي بيع سريع سُجّل بالخطأ — {entry.detail.split(' | ')[1]}: {amount:,} ₪."
     if entry.kind == "task_moved":
         return f"شغل {task_parts(entry)[0]} صار بطاقة طلب: {task_parts(entry)[1]}"
     if entry.kind in {"task", "task_done"}:
