@@ -307,6 +307,7 @@ def project(entries, normalize):
     handlers = {}  # order key -> who follows the order until it is paid
     given = {}  # order key -> its stage when it was handed to that person
     updates = {}  # order key -> day of the last change
+    frozen = {}  # order key -> the entry that froze it; any later stage brings it back to work
     tasks = {}  # number -> open task
     sales = {}  # key -> quick sale that was not taken back
     quick = {}  # key of a quick sale recorded before its money -> [entry, who has the work now, is the work finished]
@@ -360,6 +361,7 @@ def project(entries, normalize):
             job = next((job for job in reversed(jobs)
                         if normalize(job.name) == key and job.detail == detail), None)
             if job and statuses[job.key] != CANCELLED:
+                frozen.pop(job.key, None)
                 statuses[job.key] = status
                 history[job.key].append((status, entry.day))
                 touched = job
@@ -383,6 +385,13 @@ def project(entries, normalize):
                     if stage != statuses[job.key]:
                         statuses[job.key] = stage
                         history[job.key].append((stage, entry.day))
+        if entry.kind in {"frozen", "unfrozen"}:
+            job = next((job for job in jobs if job.kind == "order" and job.detail == entry.detail and normalize(job.name) == key), None)
+            if job:
+                updates[job.key] = entry.day
+                frozen.pop(job.key, None)
+                if entry.kind == "frozen":
+                    frozen[job.key] = entry
         if entry.kind == "price":
             prices[key] = entry
         if entry.kind == "task":
@@ -453,7 +462,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                phones=phones, frozen=frozen, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, cash=counted + sum(moved.values()))
 
@@ -468,9 +477,14 @@ def open_jobs(view):
     return [job for job in view["jobs"] if is_open(job, view)]
 
 
+def stage_text(job, view):
+    """The stage of an order, and whether it is frozen there."""
+    return view["statuses"][job.key] + ("، مجمّد" if job.key in view["frozen"] else "")
+
+
 def job_line(job, view):
     due = view["dues"].get(job.key)
-    return (f"{job.name} — {order_label(job)} — {free_text(job) if free(job) else f'{job.amount:,} ₪'} — الحالة: {view['statuses'][job.key]}"
+    return (f"{job.name} — {order_label(job)} — {free_text(job) if free(job) else f'{job.amount:,} ₪'} — الحالة: {stage_text(job, view)}"
             + (f" — التسليم {job.due}" if job.due else "")
             + (f" — الباقي {due:,} ₪" if due else "")
             + (f" — عند {view['handlers'][job.key]}" if job.key in view["handlers"] else ""))
@@ -506,6 +520,9 @@ def describe(entry, result):
         if numbered:
             return f"طلب رقم {numbered[1]} — {name} ({numbered[2]}) — الحالة الآن: {status}.{note}"
         return f"شغل {entry.name} ({detail}) — الحالة الآن: {status}."
+    if entry.kind in {"frozen", "unfrozen"}:
+        return f"طلب رقم {entry.detail.split(' | ')[0]} — {entry.name} — " + (
+            "مجمّد الآن. الشغل عليه متوقف حتى يُرجَع إلى العمل، وحساب الزبون لم يتغير." if entry.kind == "frozen" else "رجع إلى العمل، في المرحلة نفسها.")
     if entry.kind == "handler":
         stage, person, detail = entry.detail.split(" | ", 2)
         return f"طلب رقم {detail.split(' | ')[0]} — {entry.name} — انتقل إلى {person} للمتابعة. الحالة: {stage}."

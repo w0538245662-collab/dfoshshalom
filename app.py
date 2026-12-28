@@ -73,6 +73,7 @@ LEDGER_HELP = (
     "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567\n"
     "(العربون والموعد والرقم اختيارية)\nتصليح | الاسم | التفاصيل\nبدون سعر | المطبعة | التفاصيل\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / طباعة / تحضير / تركيب / جاهز / تم التسليم / ملغي\n"
+    "طلب 5 تجميد\nطلب 5 رجوع للعمل\n"
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
     "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nقائمة الشغل\nشغل: تصليح أو أي شغل بلا طلب، وكل واحد في سطر\nخلص شغل 3\nصفحة الطلبات\nالموقع\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
@@ -719,7 +720,7 @@ def site_order_change(site, job, form, event_key, phone):
         return "حُفظت التفاصيل."
     if form.get("extend"):
         stage = site.view["statuses"][job.key]
-        if stage in {DELIVERED, CANCELLED}:
+        if stage in {DELIVERED, CANCELLED} or job.key in site.view["frozen"]:
             raise ValueError("تغيير الموعد لطلب ما زال قيد العمل فقط.")
         if event_key not in site.view["results"]:
             due = form["extend"]
@@ -738,6 +739,8 @@ def site_order_change(site, job, form, event_key, phone):
         command = form["stage"]
     elif form.get("cancel") and site.manager:
         command = "ملغي"
+    elif form.get("freeze") in {"1", "0"} and site.manager:
+        command = "تجميد" if form["freeze"] == "1" else "رجوع للعمل"
     elif form.get("pay") and site.money(job):
         command = f"دفع {parse_amount(re.sub(r'[,٬ ]', '', form['pay']))} {'تحويل' if form.get('method') == 'تحويل' else 'كاش'}"
     elif re.fullmatch(r"\d{4}-\d\d-\d\d", form.get("due", "")):

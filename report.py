@@ -3,7 +3,7 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CASH, CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, task_parts
+from ledger import CASH, CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, stage_text, task_parts
 from orders import pending, work_lines
 
 SALES_REQUESTS = {"المبيعات", "مبيعات", "مبيعات اليوم", "مبيعات الشهر", "البيع اليومي", "البيع الشهري", "البيع السريع", "كم مبيعات اليوم", "كم مبيعات الشهر", "كم بعنا اليوم", "كم بعنا هذا الشهر"}
@@ -174,6 +174,7 @@ def daily_report(ledger, view, today, payables, months, who):
         section("متأخر عن الموعد", jobs(late)),
         section("طلبات جديدة منذ أمس", jobs(new)),
         section("متابعة الطلبات حتى الإغلاق", followed[:15]),
+        *([section(f"طلبات مجمّدة ({len(view['frozen'])})", jobs([job for job in view["jobs"] if job.key in view["frozen"]]))] if view["frozen"] else []),
         section("اتصالات التحصيل اليوم", calls),
         *([section(unpaid_title(view), unpaid_lines(view)[:10])] if view["unpaid"] else []),
         section("المال", money),
@@ -234,21 +235,22 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     updates += [f"• {entry.name}: خلص الشغل السريع — {entry.detail.partition(' | ')[2]}" for entry in saved if entry.kind == "sale_done"]
     updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind in {"promise", "sale_date"}]
     updates += [f"• {entry.name}: موعد التسليم {entry.due}" for entry in saved if entry.kind == "reschedule"]
+    updates += [f"• {entry.name}: طلب {entry.detail.split(' | ')[0]} " + ("جُمّد" if entry.kind == "frozen" else "رجع إلى العمل") for entry in saved if entry.kind in {"frozen", "unfrozen"}]
     updates += [f"• {entry.name}: زبون جديد" for entry in saved if entry.kind == "customer"]
     updates += [f"• شغل {task_parts(entry)[0]}: {short(task_parts(entry)[1])} (أُضيف إلى القائمة)"
                 for entry in saved if entry.kind == "task"]
     updates += [f"• {entry.name}: {short(entry.detail)}" for entry in saved if entry.kind == "note"]
 
     waiting = [job for job in view["jobs"] if is_open(job, view)]
-    still = [f"• {short(order_label(job))} — {job.name} — {status[job.key]} — عند {who(job)}"
+    still = [f"• {short(order_label(job))} — {job.name} — {stage_text(job, view)} — عند {who(job)}"
              + (f" — تسليم {job.due}" if job.due else "")
              + (f" — الباقي {dues[job.key]:,} ₪" if dues.get(job.key) else "")
-             + ("" if view["updates"].get(job.key, job.day) == now else " — بلا تحديث اليوم")
+             + ("" if view["updates"].get(job.key, job.day) == now or job.key in view["frozen"] else " — بلا تحديث اليوم")
              for job in waiting]
     still += [f"• شغل {number}: {short(task_parts(task)[1])}" + (f" — موعده {task.due}" if task.due else "")
               for number, task in view["tasks"].items()]
     due = [f"• {short(order_label(job))} — {job.name}" for job in waiting
-           if job.due == tomorrow and status[job.key] != DELIVERED]
+           if job.due == tomorrow and pending(job, view)]
 
     parts = [f"مساء الخير. ملخص مطبعة السلام {now}",
              section("إنجازات اليوم", limited(moved, 25)),
@@ -279,6 +281,8 @@ def orders_page(entries, view, today, who, normalize):
     def alert(job):
         if view["statuses"][job.key] == DELIVERED:
             return "بانتظار الدفع"
+        if job.key in view["frozen"]:
+            return "مجمّد"
         if not job.due:
             return "بلا موعد"
         return "متأخر" if job.due < now else {now: "اليوم", tomorrow: "غدًا"}.get(job.due, "")
