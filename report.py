@@ -232,7 +232,7 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     updates += [line + " (شيك مستلم)" for line in money("check")]
     updates += [f"• {entry.name}: صُحّح الرصيد إلى {entry.amount:,} ₪" for entry in saved if entry.kind == "adjustment"]
     updates += [f"• {entry.name}: خلص الشغل السريع — {entry.detail.partition(' | ')[2]}" for entry in saved if entry.kind == "sale_done"]
-    updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind == "promise"]
+    updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind in {"promise", "sale_date"}]
     updates += [f"• {entry.name}: موعد التسليم {entry.due}" for entry in saved if entry.kind == "reschedule"]
     updates += [f"• {entry.name}: زبون جديد" for entry in saved if entry.kind == "customer"]
     updates += [f"• شغل {task_parts(entry)[0]}: {short(task_parts(entry)[1])} (أُضيف إلى القائمة)"

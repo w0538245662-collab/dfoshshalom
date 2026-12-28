@@ -191,6 +191,11 @@ def quick_entry(key, day, sale, person, source):
                  " | ".join(filter(None, (sale.key, person, sale.detail))), "", source)
 
 
+def sale_date_entry(key, day, sale, due, source):
+    """The customer of a waiting quick sale will pay on this day."""
+    return Entry(key, day, "sale_date", sale.name, 0, f"{sale.key} | {sale.detail}", due, source)
+
+
 def sale_paid_entry(key, day, sale, amount, method, source):
     """The money of a waiting quick sale arrived: from now on it is a sale of this day. Less than the price is a discount."""
     if amount > sale.amount:
@@ -393,6 +398,9 @@ def project(entries, normalize):
         if entry.kind in {"sale_moved", "sale_done"} and entry.detail.partition(" | ")[0] in quick:
             work = quick[entry.detail.partition(" | ")[0]]
             work[1:] = [entry.detail.split(" | ")[1], False] if entry.kind == "sale_moved" else [work[1], True]
+        if entry.kind == "sale_date" and entry.detail.partition(" | ")[0] in unpaid:
+            due_key = entry.detail.partition(" | ")[0]
+            unpaid[due_key] = quick[due_key][0] = replace(unpaid[due_key], due=entry.due)
         if entry.kind == "sale_paid":
             due_key, _, detail = entry.detail.partition(" | ")
             if due_key in unpaid:  # never counted twice
@@ -526,6 +534,8 @@ def describe(entry, result):
     if entry.kind == "sale_moved":
         _, person, work = entry.detail.split(" | ")
         return f"شغل سريع — {work} — {entry.name}: الآن عند {person}."
+    if entry.kind == "sale_date":
+        return f"بيع سريع لم يُدفع بعد — {entry.detail.partition(' | ')[2]} — {entry.name}: موعد الدفع {entry.due}."
     if entry.kind == "sale_done":
         return f"خلص الشغل السريع — {entry.detail.partition(' | ')[2]} — {entry.name}."
     if entry.kind == "sale_paid":

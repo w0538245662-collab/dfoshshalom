@@ -14,7 +14,7 @@ from html import escape
 from urllib.parse import quote
 
 from orders import without_money
-from ledger import CASH, CANCELLED, DELIVERED, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, order_work, sales_total, task_parts
+from ledger import CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, order_work, sales_total, task_parts
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -248,6 +248,7 @@ class Site:
         self.former = former_customers(entries, normalize)
         self.me = ""  # the phone of the person signed in
         self.back = "1"  # where a button on a card returns to: all orders, or "mine"
+        self.sent_from = ""  # the same for the forms of a page that shows one part of the sales
         self.crew = False  # a worker who makes and installs signs: only the orders handed to them, no new ones and no money
 
     def warning(self, job):
@@ -281,7 +282,7 @@ class Site:
         return sorted(jobs, key=lambda job: (job.due or "9999", order_number(job)))
 
     def page(self, title, body, current=""):
-        links = [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد"), ("/site/sales", "المبيعات")]) + [
+        links = [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي"), ("/site/money", "بانتظار الدفع")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد"), ("/site/sales", "المبيعات")]) + [
                  ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
         nav = "".join(f'<a href="{path}"{" aria-current=page" if path == current else ""}>{name}</a>' for path, name in links)
         me = escape(self.staff.get(self.me, ""))
@@ -290,6 +291,8 @@ class Site:
         return page(title, body + foot, self.nonce, nav, self.flash)
 
     def form(self, action, inner):
+        if self.sent_from and 'name="back"' not in inner:
+            inner += f'<input type="hidden" name="back" value="{self.sent_from}">'
         return (f'<form method="post" action="{action}"><input type="hidden" name="csrf" value="{self.csrf}">'
                 f'<input type="hidden" name="op" value="{secrets.token_hex(8)}">{inner}</form>')
 
@@ -341,9 +344,9 @@ class Site:
     def task_section(self, tasks):
         cards = "".join(
             f'<div class="card"><b>شغل {number}</b><div>{escape(task_parts(task)[1])}</div><div class="facts">{self.when(task.due)}</div><div class="go">'
-            + self.form("/site/task", f'<button name="done" value="{number}" data-confirm="شغل {number}: خلص؟">خلص</button>') + "</div>"
+            + self.form("/site/task", f'<input type="hidden" name="back" value="{self.back}"><button name="done" value="{number}" data-confirm="شغل {number}: خلص؟">خلص</button>') + "</div>"
             + (("<details><summary>اجعله بطاقة طلب</summary>" + self.form("/site/task", (
-                '<label>اسم الزبون إذا كان تصليحًا له. اتركه فارغًا إذا كان الشغل للمطبعة نفسها'
+                f'<input type="hidden" name="back" value="{self.back}"><label>اسم الزبون إذا كان تصليحًا له. اتركه فارغًا إذا كان الشغل للمطبعة نفسها'
                 '<input name="customer" maxlength="120" list="names"></label>'
                 f'<button class="plain" name="move" value="{number}">افتح البطاقة</button>')) + "</details>") if self.manager else "") + "</div>"
             for number, task in tasks)
@@ -366,7 +369,11 @@ class Site:
                 facts.append(f"<span>سجّله {escape(self.person(sale.source))} في {day_text(sale.day)}</span>")
             finish = "" if done else '<div class="go">' + self.form("/site/quick", hidden + (
                 f'<button name="done" value="1" data-confirm="خلص شغل {escape(sale.name)}؟">خلص الشغل</button>')) + "</div>"
+            when = "" if self.crew or not owed else (
+                f'<details{" open" if back.startswith("money") else ""}><summary>{"تغيير" if sale.due else "تحديد"} موعد الدفع</summary>'
+                + self.form("/site/money", hidden + self.date_field(sale.due)) + "</details>")
             take = "" if self.crew or not owed else self.form("/site/sales", (
+                f'<input type="hidden" name="back" value="{back}">'
                 f'<input type="hidden" name="paid" value="{escape(sale.key)}"><br><label>كم استلمت؟ إذا كان أقل من {sale.amount:,} ₪، يُسجَّل الفرق خصمًا'
                 f'<input name="got" inputmode="numeric" required value="{sale.amount}"></label><div class="row">' + "".join(
                     f'<button name="method" value="{method}" class="plain" data-confirm="استلمت المبلغ المكتوب {method} من {escape(sale.name)}؟ يُغلق البيع، وإذا كان المبلغ أقل من {sale.amount:,} ₪ فالفرق خصم.">استلمت المبلغ {method}</button>'
@@ -377,8 +384,66 @@ class Site:
                 f'<button class="danger" name="void" value="{escape(sale.key)}" data-confirm="إلغاء هذا الشغل بمبلغ {sale.amount:,} ₪؟ ألغِه فقط إذا سُجّل بالخطأ.">إلغاء</button>')) + "</details>" if (
                     owed and not self.crew and self.may_void(sale)) else ""
             cards += (f'<div class="card"><b>{escape(sale.name)}</b><p>{escape(without_money(sale.detail) if self.crew else sale.detail)}</p><div class="facts">{"".join(facts)}</div>'
-                      f'{finish}{take}<details><summary>تحويل إلى شخص آخر</summary>{self.form("/site/quick", hidden + f"""<div class="row">{give}</div>""")}</details>{undo}</div>')
-        return f'<div class="grid">{cards}</div>'
+                      f'{finish}{take}{when}<details><summary>تحويل إلى شخص آخر</summary>{self.form("/site/quick", hidden + f"""<div class="row">{give}</div>""")}</details>{undo}</div>')
+        return cards if back.startswith("money") else f'<div class="grid">{cards}</div>'
+
+    def date_field(self, due):
+        return (f'<div class="row"><label>متى سيدفع؟<input type="date" name="promise" required min="{self.today}" value="{due if due >= self.today else ""}"></label>'
+                '<button class="plain">حفظ موعد الدفع</button></div>')
+
+    def waiting(self):
+        """Everyone who owes money: (payment date, amount, card), for customers' balances and waiting quick sales alike."""
+        rows = []
+        for key, (name, balance) in self.view["balances"].items():
+            if balance <= 0:
+                continue
+            due = self.view["promises"][key].due if key in self.view["promises"] else ""
+            orders = [job for job in self.view["jobs"] if order_number(job) and self.view["dues"].get(job.key) and self.normalize(job.name) == key]
+            other = balance - sum(self.view["dues"][job.key] for job in orders)
+            facts = "".join(f'<li><a href="/site/order/{order_number(job)}">طلب {order_number(job)}</a> — {escape(order_work(job))}<br>{escape(self.view["statuses"][job.key])}. '
+                            f'السعر {job.amount:,} ₪، دفع {job.amount - self.view["dues"][job.key]:,} ₪، الباقي {self.view["dues"][job.key]:,} ₪</li>' for job in orders) + (f"<li>{'ديون أخرى' if orders else 'دين مسجّل بلا طلب'}: {other:,} ₪</li>" if other > 0 else "")
+            got, phone = [row for row in self.view["receipts"] if row.kind == "receipt" and self.normalize(row.name) == key], self.view["phones"].get(key)
+            info = (f'<span>الهاتف <a href="tel:0{phone[4:]}" dir="ltr">0{phone[4:]}</a></span>' if phone else "<span>الهاتف غير مسجّل</span>") + (
+                f"<span>دفع حتى الآن {sum(row.amount for row in got):,} ₪، وآخر دفعة {got[-1].amount:,} ₪ في {day_text(got[-1].day)}</span>" if got else "<span>لم تُسجَّل له دفعات</span>") + (
+                f'<span class="{"late" if due < self.today else "soon"}">موعد الدفع {day_text(due)}</span>' if due else "")
+            hidden = f'<input type="hidden" name="back" value="{self.back}"><input type="hidden" name="name" value="{escape(name)}">'
+            whole = "" if not orders else f'<input type="hidden" name="order" value="{order_number(orders[0])}">' if len(orders) == 1 and other <= 0 else (
+                '<label>عن ماذا؟<select name="order"><option value="">كل الحساب</option>' + "".join(
+                    f'<option value="{order_number(job)}">طلب {order_number(job)}، الباقي {self.view["dues"][job.key]:,} ₪</option>' for job in orders) + "</select></label>")
+            take = self.form("/site/money", (
+                f'{hidden}<div class="row"><label>كم استلمت؟<input name="got" inputmode="numeric" required placeholder="الباقي {balance:,}"></label>'
+                f'<label>طريقة الدفع<select name="method"><option>كاش</option><option>تحويل</option></select></label>{whole}'
+                f'<button data-confirm="استلمت المبلغ المكتوب من {escape(name)}؟">استلمت</button></div>'))
+            rows.append((due, balance, f'<div class="card"><b>{escape(name)}: الباقي {balance:,} ₪</b><div class="facts">{info}</div><ul class="log">{facts}</ul>{take}'
+                         f'<details{"" if due else " open"}><summary>{"تغيير" if due else "تحديد"} موعد الدفع</summary>{self.form("/site/money", hidden + self.date_field(due))}</details></div>'))
+        rows += [(sale.due, sale.amount, self.quick_cards([self.view["quick"][sale.key]], self.back)) for sale in self.view["unpaid"]]
+        return rows
+
+    def money_page(self, part=""):
+        part = part if re.fullmatch(r"w[0-3]", part) else ""
+        self.back = f"money-{part}" if part else "money"
+        rows, parts, tiles = self.waiting(), [], []
+        for index, (title, color, chosen) in enumerate((
+                ("فات موعد الدفع", "#b3261e", [row for row in rows if row[0] and row[0] < self.today]),
+                ("يدفعون اليوم", "#17694a", [row for row in rows if row[0] == self.today]),
+                ("لم يُحدَّد موعد", "#8a5300", [row for row in rows if not row[0]]),
+                ("موعدهم قادم", "#1c4587", [row for row in rows if row[0] > self.today]))):
+            if not chosen or part and part != f"w{index}":
+                continue
+            chosen.sort(key=lambda row: (row[0], -row[1]))
+            days, cards = {}, ""
+            for due, amount, card in chosen:
+                days.setdefault(due, []).append(card)
+            for due, group in days.items():
+                cards += (f"<p><b>{day_text(due)}</b></p>" if due and due != self.today else "") + f'<div class="grid">{"".join(group)}</div>'
+            tiles.append(f'<a href="/site/money?s=w{index}" style="background:{color}"><strong>{len(chosen)}</strong>{title}</a>')
+            parts.append(f'<h2 id="w{index}">{title} <span>({len(chosen)})</span>: {sum(row[1] for row in chosen):,} ₪</h2>{cards}')
+        if part:
+            return self.page("بانتظار الدفع", '<p><a class="act" href="/site/money">رجوع إلى كل من لم يدفع</a></p>'
+                             + ("".join(parts) or '<p class="empty">لا يوجد أحد هنا الآن.</p>'), "/site/money")
+        return self.page("بانتظار الدفع", f'<h1>بانتظار الدفع: {sum(row[1] for row in rows):,} ₪</h1><nav class="tiles">{"".join(tiles)}</nav>'
+                         + ("".join(parts) + '<p class="empty">الموعد للمتابعة عندكم، ولا تصل رسالة إلى الزبون. من يدفع كل ما عليه يخرج من هذه الصفحة وحده.</p>'
+                            if rows else '<p class="empty">لا أحد عليه مبلغ الآن.</p>'), "/site/money")
 
     def known_names(self):
         return "".join(f'<option value="{escape(name)}">' for name, _ in self.view["balances"].values())
@@ -436,47 +501,61 @@ class Site:
             steps = (DELIVERED, *steps) if order_work(job).startswith(REPAIR) else (*steps, DELIVERED)
         return steps
 
-    def board(self, mine=False):
-        """Every open order this person may see, or only the ones they are responsible for."""
+    def board(self, mine=False, part=""):
+        """Every open order this person may see, or only the ones they are responsible for; with a part, only that tile's."""
         mine = mine or not self.manager
         self.back = "mine" if mine and self.manager else "1"
+        base = "/site/mine" if self.back == "mine" else "/site"
+        part = part if re.fullmatch(r"quick|tasks|coming|s[0-9]", part) else ""
+        self.back += f"-{part}" if part else ""
+        names = {"quick": "شغل سريع", "tasks": "أعمال أخرى بدون طلب", "coming": "قادم من التصميم"}
         jobs = [job for job in self.view["jobs"] if is_open(job, self.view) and self.visible(job)]
         own = [job for job in jobs if self.holds(job)]
         jobs = own if mine else jobs
         jobs.sort(key=lambda job: (job.due or "9999", order_number(job) or 0))
         tasks = self.tasks(mine)
         quick = [job for job in self.view["quick"].values() if (not job[2] and self.is_me(job[1]) if mine else True)]
-        parts, tiles = [self.task_section(tasks)], []
+        parts, tiles = [("tasks", self.task_section(tasks))], []
         if quick:
-            parts.append(f'<h2 id="quick">شغل سريع <span>({len(quick)})</span></h2>' + self.quick_cards(quick, self.back))
-            tiles.append(f'<a href="#quick" style="background:#17694a"><strong>{len(quick)}</strong>شغل سريع</a>')
+            parts.append(("quick", f'<h2 id="quick">شغل سريع <span>({len(quick)})</span></h2>' + self.quick_cards(quick, self.back)))
+            tiles.append(f'<a href="{base}?s=quick" style="background:#17694a"><strong>{len(quick)}</strong>شغل سريع</a>')
         if own and not mine:
             tiles.append(f'<a href="/site/mine" style="background:#17233a"><strong>{len(own)}</strong>في مسؤوليتي</a>')
         if tasks:
-            tiles.append(f'<a href="#tasks" style="background:#4a5568"><strong>{len(tasks)}</strong>أعمال أخرى</a>')
+            tiles.append(f'<a href="{base}?s=tasks" style="background:#4a5568"><strong>{len(tasks)}</strong>أعمال أخرى</a>')
+        owing = 0 if mine else sum(balance > 0 for _, balance in self.view["balances"].values()) + len(self.view["unpaid"])
+        if owing:
+            tiles.append(f'<a href="/site/money" style="background:{COLORS[DELIVERED]}"><strong>{owing}</strong>بانتظار الدفع</a>')
         stages = [*STAGES, *sorted({self.view["statuses"][job.key] for job in jobs} - set(STAGES))]
-        for index, stage in enumerate(stages):
+        for stage in stages:
+            index = JOB_STATUSES.index(stage)
+            names[f"s{index}"] = "تم التسليم، ولم يُدفع كل المبلغ" if stage == DELIVERED else TITLES.get(stage, stage)
             chosen = [job for job in jobs if self.view["statuses"][job.key] == stage]
             if chosen:
                 name = "عند العمال" if stage == "تنفيذ" else TITLES.get(stage, stage)
-                tiles.append(f'<a href="#s{index}" style="background:{COLORS.get(stage, "#5b6880")}">'
-                             f"<strong>{len(chosen)}</strong>{escape(name)}</a>")
-                parts.append(f'<h2 id="s{index}">{escape(TITLES.get(stage, stage))} <span>({len(chosen)})</span></h2>'
-                             f'<div class="grid">{"".join(map(self.card, chosen))}</div>')
+                if stage != DELIVERED or mine:  # a manager has the page of everyone who owes money instead
+                    tiles.append(f'<a href="{base}?s=s{index}" style="background:{COLORS.get(stage, "#5b6880")}">'
+                                 f"<strong>{len(chosen)}</strong>{escape(name)}</a>")
+                parts.append((f"s{index}", f'<h2 id="s{index}">{escape(names[f"s{index}"])} <span>({len(chosen)})</span></h2>'
+                              f'<div class="grid">{"".join(map(self.card, chosen))}</div>'))
         coming = self.coming() if self.crew else []
         if coming:
-            tiles.append(f'<a href="#coming" style="background:{COLORS["تصميم"]}"><strong>{len(coming)}</strong>قادم من التصميم</a>')
-            parts.append(f'<h2 id="coming">قادم من التصميم <span>({len(coming)})</span></h2>'
+            tiles.append(f'<a href="{base}?s=coming" style="background:{COLORS["تصميم"]}"><strong>{len(coming)}</strong>قادم من التصميم</a>')
+            parts.append(("coming", f'<h2 id="coming">قادم من التصميم <span>({len(coming)})</span></h2>'
                          '<p class="empty">للعلم فقط. يصلك إشعار عندما يُحوَّل الطلب إليك.</p><div class="grid">' + "".join(
                              f'<div class="card"><b>{order_number(job)} — {escape(job.name)}</b><p>{escape(self.work(job))}</p>'
                              f'<div class="facts"><span>في التصميم عند {escape(self.who(job))}</span>{self.due(job)}</div></div>'
-                             for job in coming) + "</div>")
+                             for job in coming) + "</div>"))
+        if part:
+            shown = "".join(html for key, html in parts if key == part)
+            return self.page(names.get(part, "الطلبات"), f'<p><a class="act" href="{base}">رجوع إلى كل الطلبات</a></p>'
+                             + (shown or f'<h1>{names.get(part, "الطلبات")}</h1><p class="empty">لا يوجد شيء هنا الآن.</p>'), base)
         if not jobs and not tasks and not quick:
-            parts.insert(0, f'<p class="empty">{"لا يوجد شغل عندك الآن." if mine else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>')
+            parts.insert(0, ("", f'<p class="empty">{"لا يوجد شغل عندك الآن." if mine else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>'))
         title = "الطلبات التي في مسؤوليتي" if mine else "الطلبات الجارية"
         head = f'<h1>{title}: {len(jobs)}</h1>{self.news(own)}<nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
         told, holiday = self.holidays() if self.manager else ("", "")
-        return self.page(title, told + head + "".join(parts) + holiday, "/site/mine" if self.back == "mine" else "/site")
+        return self.page(title, told + head + "".join(html for _, html in parts) + holiday, base)
 
     def holidays(self):
         """Who gets no messages now, and the form for it. Only managers see these."""
@@ -625,9 +704,15 @@ class Site:
     def may_void(self, sale):
         return self.manager or sale.source == self.me
 
-    def sales_page(self, back=0, values=None):
+    def sales_page(self, back=0, values=None, part=""):
         """Quick sales: a form, one day's list, and its month by day. Only managers also see what customers paid on orders."""
         values = {name: escape(text) for name, text in (values or {}).items()}
+        part = part if part in {"cash", "day", "month"} else ""
+        self.sent_from = f"sales-{part}" if part else ""
+
+        def path(away, where):
+            return f"/site/sales?s={where}&amp;d={away}" if part else f"/site/sales?d={away}#{where}" if away else f"/site/sales#{where}"
+
         today = date.fromisoformat(self.today)
         shown = today - timedelta(days=back)
         day, month = shown.isoformat(), shown.isoformat()[:7]
@@ -655,8 +740,8 @@ class Site:
         quick = list(self.view["quick"].values())
         owed = sum(sale.amount for sale in self.view["unpaid"])
         name = "اليوم" if not back else "أمس" if back == 1 else f"يوم {day_text(day)}"
-        links = f'<a href="/site/sales?d={back + 1}#day">اليوم السابق</a>' + (
-            f' — <a href="/site/sales{f"?d={back - 1}" if back > 1 else ""}#day">اليوم التالي</a>' if back else "")
+        links = f'<a href="{path(back + 1, "day")}">اليوم السابق</a>' + (
+            f' — <a href="{path(back - 1, "day")}">اليوم التالي</a>' if back else "")
 
         def paid(start):
             return sum(row.amount for row in self.view["receipts"] if row.kind == "receipt" and row.day.startswith(start))
@@ -667,15 +752,15 @@ class Site:
             sales, orders = sales_total(self.view, one), paid(one) if self.manager else 0
             if one <= self.today and (sales or orders):
                 away = (today - date.fromisoformat(one)).days
-                rows += (f'<tr><td><a href="/site/sales?d={away}#day">{one[8:]}/{one[5:7]}</a></td><td>{sales:,}</td>'
+                rows += (f'<tr><td><a href="{path(away, "day")}">{one[8:]}/{one[5:7]}</a></td><td>{sales:,}</td>'
                          + (f"<td>{orders:,}</td><td>{sales + orders:,}</td>" if self.manager else "") + "</tr>")
         total, orders = sales_total(self.view, month), paid(month) if self.manager else 0
         more = "<th>دفعات الطلبات والديون</th><th>المجموع</th>" if self.manager else ""
         table = (f"<table><thead><tr><th>اليوم</th><th>بيع سريع</th>{more}</tr></thead><tbody>{rows}</tbody><tfoot><tr><td>الشهر</td>"
                  f"<td>{total:,}</td>{f'<td>{orders:,}</td><td>{total + orders:,}</td>' if self.manager else ''}</tr></tfoot></table>"
                  if rows else '<p class="empty">لم يُسجَّل شيء في هذا الشهر.</p>')
-        months = f'<a href="/site/sales?d={back + shown.day}#month">الشهر السابق</a>' + (
-            "" if this_month else ' — <a href="/site/sales#month">هذا الشهر</a>')
+        months = f'<a href="{path(back + shown.day, "month")}">الشهر السابق</a>' + (
+            "" if this_month else f' — <a href="{path(0, "month")}">هذا الشهر</a>')
         out = sum(entry.amount for entry in self.view["expenses"] if entry.day.startswith(month))
         spend = self.form("/site/sales", f"""<div class="row"><label>لماذا؟<input name="why" required minlength="2" maxlength="300" placeholder="مثل: قهوة للمكتب" value="{values.get("why", "")}"></label>
 <label>المبلغ بالشيكل<input name="spent" inputmode="numeric" required value="{values.get("spent", "")}"></label></div><br><button>سجّل المصروف</button>""")
@@ -691,15 +776,18 @@ class Site:
                 f'{spend}<br>{main}<h2>ما خرج من الصندوق {name} <span>({len(spent)})</span></h2>'
                 + ("".join(line(entry, entry.detail) for entry in reversed(spent)) or '<p class="empty">لا يوجد.</p>')
                 + f'<p>صُرف {"هذا الشهر" if this_month else f"في شهر {label}"}: {out:,} ₪<br>نُقل إلى الصندوق الرئيسي: {back_to_main:,} ₪</p>{count}</div>')
-        body = (f'<h1>المبيعات</h1><nav class="tiles"><a href="#cash" style="background:#8a5300"><strong>{self.view["cash"]:,} ₪</strong>{CASH}</a>'
-                f'<a href="#day" style="background:#17694a"><strong>{sales_total(self.view, day):,} ₪</strong>بيع سريع {name}</a>'
-                f'<a href="#month" style="background:#1c4587"><strong>{total:,} ₪</strong>بيع سريع {"هذا الشهر" if this_month else f"شهر {label}"}</a></nav>'
+        days = f'<div class="box" id="day"><h2>مبيعات {name} <span>({len(sold)})</span></h2>{lines or "<p class=empty>لا يوجد بيع سريع في هذا اليوم.</p>"}<p>{links}</p></div>'
+        whole_month = f'<div class="box" id="month"><h2>شهر {label}، بالشيكل</h2>{table}<p>{months}</p></div>'
+        if part:
+            return self.page("المبيعات", '<p><a class="act" href="/site/sales">رجوع إلى المبيعات</a></p>' + {"cash": cash, "day": days, "month": whole_month}[part], "/site/sales")
+        at = f"&amp;d={back}" if back else ""
+        body = (f'<h1>المبيعات</h1><nav class="tiles"><a href="/site/sales?s=cash{at}" style="background:#8a5300"><strong>{self.view["cash"]:,} ₪</strong>{CASH}</a>'
+                f'<a href="/site/sales?s=day{at}" style="background:#17694a"><strong>{sales_total(self.view, day):,} ₪</strong>بيع سريع {name}</a>'
+                f'<a href="/site/sales?s=month{at}" style="background:#1c4587"><strong>{total:,} ₪</strong>بيع سريع {"هذا الشهر" if this_month else f"شهر {label}"}</a></nav>'
                 f'<div class="box"><h2>زبون سريع</h2>{form}</div>'
                 + (f'<div class="box" id="unpaid"><h2>شغل سريع مفتوح <span>({len(quick)})</span></h2><p>لم يُدفع بعد: {owed:,} ₪</p>{self.quick_cards(quick, "sales")}'
                    '<p class="empty">يُحسب المبلغ في المبيعات في اليوم الذي يُستلم فيه، والكاش يدخل الصندوق الصغير.</p></div>' if quick else "") +
-                f'<div class="box" id="day"><h2>مبيعات {name} <span>({len(sold)})</span></h2>{lines or "<p class=empty>لا يوجد بيع سريع في هذا اليوم.</p>"}<p>{links}</p></div>'
-                f'{cash}'
-                f'<div class="box" id="month"><h2>شهر {label}، بالشيكل</h2>{table}<p>{months}</p></div>'
+                f'{days}{cash}{whole_month}'
                 '<p class="empty">البيع السريع لا يفتح طلبًا، ولا يغيّر حساب أي زبون، ولا يرسل رسالة. إذا دفع الزبون جزءًا فقط، افتح له طلبًا جديدًا.</p>')
         return self.page("المبيعات", body, "/site/sales")
 

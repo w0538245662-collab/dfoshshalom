@@ -256,7 +256,11 @@ def collection_list(view, today):
             continue
         line = f"{name} — {balance:,} ₪ — {promise.due}" + (f" — {promise.detail}" if promise.detail else "")
         (late if promise.due < today else now if promise.due == today else later).append((promise.due, line))
-    parts = [f"خطة التحصيل {today}\nإجمالي ديون الزبائن: {total:,} ₪"]
+    for sale in view["unpaid"]:
+        line = f"{sale.name} — {sale.amount:,} ₪ — بيع سريع" + (f" — {sale.due}" if sale.due else "")
+        (undated if not sale.due else late if sale.due < today else now if sale.due == today else later).append((sale.due or -sale.amount, line))
+    parts = [f"خطة التحصيل {today}\nإجمالي ديون الزبائن: {total:,} ₪"
+             + (f"\nبيع سريع لم يُدفع بعد: {sum(sale.amount for sale in view['unpaid']):,} ₪" if view["unpaid"] else "")]
     for title, rows in (("فات موعد الدفع", late), ("موعدهم اليوم", now), ("مواعيد قادمة", later),
                         ("بلا موعد دفع، الأكبر أولًا", undated)):
         if rows:

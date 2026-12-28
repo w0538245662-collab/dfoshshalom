@@ -10,7 +10,7 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import (JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, quick_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
+from ledger import (JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
 from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
@@ -24,7 +24,7 @@ KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
     "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
-    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ",
+    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -143,7 +143,7 @@ TOOLS = [
         "name": {**TEXT, "description": "الاسم كما هو مسجّل"},
         "phone": {**TEXT, "description": "رقم الهاتف كما كتبه المسؤول"},
     }),
-    tool("set_payment_date", "يسجّل الموعد الذي سيدفع فيه زبون دينه، ويحل محل الموعد السابق.", {
+    tool("set_payment_date", "يسجّل الموعد الذي سيدفع فيه زبون دينه أو ثمن بيع سريع لم يُدفع بعد، ويحل محل الموعد السابق.", {
         "name": {**TEXT, "description": "اسم الزبون كما هو مسجّل"},
         "day": {**TEXT, "description": "موعد الدفع YYYY-MM-DD"},
         "reason": {**TEXT, "description": "سبب التأخير، أو نص فارغ"},
@@ -460,7 +460,16 @@ class Session:
         reason = clean(reason, 0, 500, "السبب")
         if not self.due_date(day):
             raise ValueError("موعد الدفع مطلوب. لم يُحفظ شيء.")
-        view = project(self.ledger.read(), self.normalize)
+        entries = self.ledger.read()
+        view = project(entries, self.normalize)
+        waiting = [sale for sale in view["unpaid"] if self.normalize(sale.name) == self.normalize(name)]
+        if waiting and not view["balances"].get(self.normalize(name), ("", 0))[1]:
+            key = self.key("sale_date", self.normalize(name), day)
+            if key in view["results"]:
+                return self.confirm(describe(next(entry for entry in entries if entry.key == key), view["results"][key]))
+            if len(waiting) > 1:
+                raise ValueError("لهذا الزبون أكثر من بيع سريع لم يُدفع. تحديد الموعد لكل بيع من صفحة «بانتظار الدفع» في الموقع. لم يُحفظ شيء.")
+            return self.write(sale_date_entry(key, self.day, waiting[0], self.due_date(day), self.sender))
         name = self.customer(view, clean(name, 2, 120, "الاسم"), False)
         entry = Entry(self.key("promise", self.normalize(name), day), self.day, "promise", name, 0,
                       reason, self.due_date(day), self.sender)
