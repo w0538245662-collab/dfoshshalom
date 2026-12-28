@@ -62,6 +62,7 @@ LISTS = {
 }
 
 
+COLLECTOR_PHONE = "+972508885806"  # is told when a quick job is finished and its money is still to be collected
 HEBREW = str.maketrans("בדהזחטכךלמםנןסעפףצץקרשתג", "بدهزحطككلممننسعففصصقرشتج")
 
 
@@ -145,7 +146,15 @@ def daily_tasks(view, designers, today, normalize):
             phone, _ = responsible(job, view, staff, designers, normalize)
             if phone:
                 groups.setdefault(phone, []).append(job)
-    messages = {}
+    messages, quick = {}, {}
+    for sale, person, done in view["quick"].values():
+        phone = None if done else staff.get(normalize(person))
+        if phone:
+            work = without_money(sale.detail) if is_crew(phone, view, designers, normalize) else sale.detail
+            quick.setdefault(phone, []).append(f"• {work} — {sale.name}")
+    for phone, lines in quick.items():
+        quick[phone] = f"شغل سريع عندك ({len(lines)}):\n" + "\n".join(lines[:20]) + "\nعند الانتهاء: من الموقع."
+        messages[phone] = "صباح الخير. " + quick[phone]
     for phone, jobs in groups.items():
         lines, crew = [], is_crew(phone, view, designers, normalize)
         for job in jobs[:20]:
@@ -169,7 +178,8 @@ def daily_tasks(view, designers, today, normalize):
             f"صباح الخير. الطلبات التي عندك للمتابعة ({len(jobs)}):", *lines,
             *([f"و{len(jobs) - 20} غيرها"] if len(jobs) > 20 else []),
             f"حدّث كل طلب اليوم: ماذا أنجزت، ومتى ينتهي؟ أمثلة على الطلب {number}:\n{help_text}\n"
-            f"تحويله إلى شخص آخر: طلب {number} متابعة ثم الاسم\nأو من الموقع: اكتب «الموقع» ليصلك الرابط"))[:4000]
+            f"تحويله إلى شخص آخر: طلب {number} متابعة ثم الاسم\nأو من الموقع: اكتب «الموقع» ليصلك الرابط",
+            *([quick[phone]] if phone in quick else [])))[:4000]
     return messages
 
 
@@ -432,6 +442,22 @@ def notices(entries, view, designers, normalize, known=None, former=frozenset())
     result = []
     staff = staff_phones(view, designers, normalize)
     for entry in entries:
+        if entry.kind in {"sale_moved", "sale_done"}:
+            sale, person, done = view["quick"].get(entry.detail.partition(" | ")[0], (None, "", False))
+            if sale is None or done != (entry.kind == "sale_done"):
+                continue
+            by = next((name for name, number in staff.items() if number == entry.source), "")
+            owed = sale.key in {item.key for item in view["unpaid"]}
+            phone = COLLECTOR_PHONE if done else staff.get(normalize(person))
+            if phone == entry.source or done and not owed:
+                continue
+            crew = is_crew(phone, view, designers, normalize)
+            text = ("مطبعة السلام — " + ("خلص شغل سريع، بقي استلام المبلغ" if done else "شغل سريع عندك الآن") + (f"\n{'أنهاه' if done else 'من'}: {by}" if by else "")
+                    + f"\nالزبون: {sale.name}\n{customer_phone(sale, view, normalize)}\nالشغل: {without_money(sale.detail) if crew else sale.detail}"
+                    + ("" if crew else f"\nالمبلغ: {sale.amount:,} ₪" + ("" if owed else "، مدفوع") + (f"\nموعد الدفع: {sale.due}" if owed and sale.due else ""))
+                    + ("\nعند استلام المبلغ سجّله من الموقع، في صفحة المبيعات." if done else
+                       "\nعند الانتهاء، أو لتحويله إلى شخص آخر: افتح الموقع. اكتب «الموقع» ليصلك الرابط."))
+            result.append((entry, phone, text, "المسؤول " + next((name for name, number in staff.items() if number == phone), person)))
         if entry.kind == "handler":
             stage, person, detail = entry.detail.split(" | ", 2)
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail

@@ -20,6 +20,16 @@ def whole(value):
     return int(match[1] + match[2].replace(",", "")) if match else None
 
 
+def unpaid_lines(view):
+    """The quick sales that still wait for their money."""
+    held = {key: person for key, (_, person, done) in view["quick"].items() if not done}
+    return [f"• {sale.name} — {sale.detail}: {sale.amount:,} ₪" + (f" — الشغل عند {held[sale.key]}" if sale.key in held else "") + (f" — موعد الدفع {sale.due}" if sale.due else "") for sale in view["unpaid"]]
+
+
+def unpaid_title(view):
+    return f"بيع سريع لم يُدفع بعد ({len(view['unpaid'])}): {sum(sale.amount for sale in view['unpaid']):,} ₪"
+
+
 def sales_text(view, today):
     """Today's quick sales, and the totals of the day and the month."""
     now = today.isoformat()
@@ -27,7 +37,8 @@ def sales_text(view, today):
     lines = [f"• {sale.detail.rpartition(' | ')[0]}: {sale.amount:,} ₪ {sale.detail.rpartition(' | ')[2]}" for sale in sold]
     lines = [f"و{len(lines) - 30} قبلها"] + lines[-30:] if len(lines) > 30 else lines
     return (f"*البيع السريع اليوم ({len(sold)}): {sales_total(view, now):,} ₪*\n" + ("\n".join(lines) or "لا يوجد")
-            + f"\n\nمنذ أول الشهر: {sales_total(view, now[:7]):,} ₪")
+            + f"\n\nمنذ أول الشهر: {sales_total(view, now[:7]):,} ₪"
+            + (f"\n\n*{unpaid_title(view)}*\n" + "\n".join(unpaid_lines(view)[:30]) if view["unpaid"] else ""))
 
 
 def spent(view, start):
@@ -164,6 +175,7 @@ def daily_report(ledger, view, today, payables, months, who):
         section("طلبات جديدة منذ أمس", jobs(new)),
         section("متابعة الطلبات حتى الإغلاق", followed[:15]),
         section("اتصالات التحصيل اليوم", calls),
+        *([section(unpaid_title(view), unpaid_lines(view)[:10])] if view["unpaid"] else []),
         section("المال", money),
     ))
 
@@ -219,6 +231,7 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     updates = [line + " (دين جديد)" for line in money("debt")]
     updates += [line + " (شيك مستلم)" for line in money("check")]
     updates += [f"• {entry.name}: صُحّح الرصيد إلى {entry.amount:,} ₪" for entry in saved if entry.kind == "adjustment"]
+    updates += [f"• {entry.name}: خلص الشغل السريع — {entry.detail.partition(' | ')[2]}" for entry in saved if entry.kind == "sale_done"]
     updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind == "promise"]
     updates += [f"• {entry.name}: موعد التسليم {entry.due}" for entry in saved if entry.kind == "reschedule"]
     updates += [f"• {entry.name}: زبون جديد" for entry in saved if entry.kind == "customer"]
@@ -245,6 +258,7 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
                  [f"• صُرف — {short(entry.detail)}: {entry.amount:,} ₪" for entry in view["expenses"] if entry.day == now]
                  + [f"• نُقل إلى الصندوق الرئيسي: {entry.amount:,} ₪" for entry in view["returned"] if entry.day == now]))]
                if view["cash"] or view["expenses"] or view["sales"] else []),
+             *([section(unpaid_title(view), limited(unpaid_lines(view)))] if view["unpaid"] else []),
              section("تحديثات أخرى", limited(updates)),
              section("ما زال مفتوحًا", limited(still, 25)),
              section("تسليم غدًا", limited(due))]

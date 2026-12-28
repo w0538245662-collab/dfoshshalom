@@ -33,6 +33,7 @@ OPERATIONS = {
     "الي الصندوق الرئيسي": "cash_main",
 }
 QUICK = "زبون سريع"  # the name on a quick sale when none is given
+LATER = "لم يدفع بعد"  # the payment method of a quick sale that waits for its money
 CASH = "الصندوق الصغير"  # the cash in the shop: quick sales paid in cash, less office expenses
 TO_MAIN = "إلى الصندوق الرئيسي"
 SHOP = "المطبعة"  # the name on orders for the shop's own work
@@ -170,19 +171,37 @@ def order_entries(key, day, name, amount, work, deposit, due, source, view, phon
     return entries
 
 
-def sale_entry(key, day, work, amount, method, name, source):
-    """Work done and paid on the spot. It opens no order and changes no balance."""
+def sale_entry(key, day, work, amount, method, name, source, due=""):
+    """Work done and paid on the spot, or with LATER still waiting for its money. It opens no order and changes no balance."""
     work, name = (" ".join(text.replace("|", "/").split()) for text in (work, name))
     if not 2 <= len(work) <= 300:
         raise ValueError("اكتب ماذا بِيع باختصار.")
     if name and not 2 <= len(name) <= 120:
         raise ValueError("اكتب اسم الزبون الكامل، أو اتركه فارغًا.")
+    if method == LATER:
+        if not name:
+            raise ValueError("اكتب اسم الزبون الذي لم يدفع بعد.")
+        return Entry(key, day, "sale_due", name, amount, work, due, source)
     return Entry(key, day, "sale", name or QUICK, amount, f"{work} | {'تحويل' if 'تحويل' in method else 'كاش'}", "", source)
+
+
+def quick_entry(key, day, sale, person, source):
+    """The work of a quick sale is with this person now, or finished when no person is given."""
+    return Entry(key, day, "sale_moved" if person else "sale_done", sale.name, 0,
+                 " | ".join(filter(None, (sale.key, person, sale.detail))), "", source)
+
+
+def sale_paid_entry(key, day, sale, amount, method, source):
+    """The money of a waiting quick sale arrived: from now on it is a sale of this day. Less than the price is a discount."""
+    if amount > sale.amount:
+        raise ValueError(f"السعر المسجّل {sale.amount:,} ₪ فقط. اكتب المبلغ الذي استلمته، بدون زيادة على السعر.")
+    less = f" (السعر {sale.amount:,} ₪، خصم {sale.amount - amount:,} ₪)" if amount < sale.amount else ""
+    return Entry(key, day, "sale_paid", sale.name, amount, f"{sale.key} | {sale.detail}{less} | {'تحويل' if 'تحويل' in method else 'كاش'}", "", source)
 
 
 def void_entry(key, day, sale, source):
     """Takes back a quick sale or an expense recorded by mistake; both rows stay in the ledger."""
-    return Entry(key, day, "sale_void" if sale.kind == "sale" else "cash_void", sale.name, sale.amount, f"{sale.key} | {sale.detail}", "", source)
+    return Entry(key, day, "sale_void" if sale.kind in {"sale", "sale_due"} else "cash_void", sale.name, sale.amount, f"{sale.key} | {sale.detail}", "", source)
 
 
 def expense_entry(key, day, reason, amount, source, view, to_main=False):
@@ -223,10 +242,10 @@ def parse_command(text, normalize):
     if kind == "sale":
         if not 3 <= len(parts) <= 5:
             raise ValueError("اكتب: بيع سريع | ماذا بِيع | المبلغ | كاش")
-        method = next((part for part in parts[3:] if normalize(part) in {"كاش", "نقدا", "تحويل"}), "")
+        method = next((part for part in parts[3:] if normalize(part) in {"كاش", "نقدا", "تحويل", "لم يدفع", LATER}), "")
         name = next((part for part in parts[3:] if part and part != method), "")
-        sale = sale_entry("", "", parts[1], parse_amount(parts[2]), method, name, "")
-        return kind, sale.name, sale.amount, sale.detail, "", False, 0
+        sale = sale_entry("", "", parts[1], parse_amount(parts[2]), LATER if "يدفع" in normalize(method) else method, name, "")
+        return sale.kind, sale.name, sale.amount, sale.detail, "", False, 0
     if kind == "cash_out":
         if len(parts) != 3 or not 2 <= len(parts[1]) <= 300:
             raise ValueError("اكتب: مصروف | لماذا | المبلغ")
@@ -285,6 +304,8 @@ def project(entries, normalize):
     updates = {}  # order key -> day of the last change
     tasks = {}  # number -> open task
     sales = {}  # key -> quick sale that was not taken back
+    quick = {}  # key of a quick sale recorded before its money -> [entry, who has the work now, is the work finished]
+    unpaid, settled = {}, {}  # quick sales waiting for their money; key of the payment -> the sale it paid
     expenses = {}  # key -> petty cash expense that was not taken back
     returned = {}  # key -> amount handed over from the petty cash to the main cash
     quiet = {}  # phone -> who is on holiday: the last day, and the phone that gets the messages instead
@@ -367,6 +388,18 @@ def project(entries, normalize):
             sales[entry.key] = entry
             if entry.detail.endswith(" | كاش"):
                 moved[entry.key] = entry.amount
+        if entry.kind == "sale_due":
+            unpaid[entry.key], quick[entry.key] = entry, [entry, "", True]
+        if entry.kind in {"sale_moved", "sale_done"} and entry.detail.partition(" | ")[0] in quick:
+            work = quick[entry.detail.partition(" | ")[0]]
+            work[1:] = [entry.detail.split(" | ")[1], False] if entry.kind == "sale_moved" else [work[1], True]
+        if entry.kind == "sale_paid":
+            due_key, _, detail = entry.detail.partition(" | ")
+            if due_key in unpaid:  # never counted twice
+                settled[entry.key] = unpaid.pop(due_key)
+                sales[entry.key] = replace(entry, kind="sale", detail=detail)
+                if detail.endswith(" | كاش"):
+                    moved[entry.key] = entry.amount
         if entry.kind == "cash_out":
             expenses[entry.key], moved[entry.key] = entry, -entry.amount
         if entry.kind == "cash_main":
@@ -375,8 +408,12 @@ def project(entries, normalize):
             quiet[entry.detail.partition(" | ")[0]] = entry
         if entry.kind in {"sale_void", "cash_void"}:
             # Something from before the last count is already in the counted amount.
-            for held in (sales, expenses, returned, moved):
-                held.pop(entry.detail.partition(" | ")[0], None)
+            gone = entry.detail.partition(" | ")[0]
+            for held in (sales, unpaid, quick, expenses, returned, moved):
+                held.pop(gone, None)
+            if gone in settled:  # only the payment was a mistake: the sale waits for its money again
+                waiting = settled.pop(gone)
+                unpaid[waiting.key] = waiting
         if entry.kind == "cash_count":
             counted, moved = entry.amount, {}
         if entry.kind == "promise":
@@ -408,7 +445,8 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()),
+                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, cash=counted + sum(moved.values()))
 
 
@@ -483,6 +521,16 @@ def describe(entry, result):
     if entry.kind == "sale":
         work, _, method = entry.detail.rpartition(" | ")
         return f"بيع سريع — {work}: {amount:,} ₪ {method}" + ("." if entry.name == QUICK else f" — {entry.name}.")
+    if entry.kind == "sale_due":
+        return f"بيع سريع لم يُدفع بعد — {entry.detail}: {amount:,} ₪ — {entry.name}." + (f" موعد الدفع: {entry.due}." if entry.due else "")
+    if entry.kind == "sale_moved":
+        _, person, work = entry.detail.split(" | ")
+        return f"شغل سريع — {work} — {entry.name}: الآن عند {person}."
+    if entry.kind == "sale_done":
+        return f"خلص الشغل السريع — {entry.detail.partition(' | ')[2]} — {entry.name}."
+    if entry.kind == "sale_paid":
+        _, work, method = entry.detail.split(" | ")
+        return f"استُلم ثمن بيع سريع — {work}: {amount:,} ₪ {method} — {entry.name}."
     if entry.kind == "sale_void":
         return f"أُلغي بيع سريع سُجّل بالخطأ — {entry.detail.split(' | ')[1]}: {amount:,} ₪."
     if entry.kind == "cash_out":

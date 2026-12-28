@@ -10,8 +10,8 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import (JOB_STATUSES, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, sale_entry, sales_total, task_parts)
-from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, pending, new_task, refusal, staff_phones,
+from ledger import (JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, quick_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
+from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
 MODEL = "claude-opus-5-6"
@@ -24,7 +24,7 @@ KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
     "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
-    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ",
+    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -42,7 +42,7 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - save_record للزبائن والديون والمقبوضات والشيكات المستلمة والأسعار. open_order لفتح بطاقة طلب شغل جديد. add_product لصنف جديد في المنيو. set_job_status لنقل الطلب بين المراحل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. set_payment_date لموعد وعد به زبون عليه دين، مع سبب التأخير إن ذُكر. save_note لأي معلومة أخرى مفيدة، مثل توضيح أن اسمين لجهة واحدة.
 - كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
 - شغل بلا سعر هو أيضًا طلب له رقم: افتحه بـ open_free_order. التصليح أو التعديل لشغل سابق لزبون: repair=true واسم الزبون، ويذهب إلى التنفيذ. شغل للمطبعة نفسها، مثل تصميم باب المطبعة: repair=false والاسم «المطبعة»، ويبدأ عند المصمم. لا يتغير حساب أحد، ولا تسأل عن السعر. إذا كان شغلًا جديدًا لزبون ولم يُذكر سعره فهو ليس من هذا النوع، فاسأل عن السعر. add_task فقط لمهمة ليست تصليحًا ولا تصميمًا ولا إنتاجًا، مثل شراء مواد، وعند انتهائها finish_task. لا تحفظ شغلًا مطلوبًا كملاحظة. قائمة الشغل تعني الطلبات المفتوحة وهذه المهام معًا.
-- البيع السريع: شغل صغير خلص ودُفع كله في الحال، مثل «بعت كروت ب 80 كاش» أو «زبون سريع طباعة 50». سجّله بـ record_sale، ولا تفتح له طلبًا ولا زبونًا ولا تسجّله كمقبوض، ولا تسأل عن الاسم. إذا بقي مبلغ أو لم يخلص الشغل فهو طلب عادي. إلغاء بيع سُجّل بالخطأ يكون من صفحة المبيعات في الموقع فقط.
+- البيع السريع: شغل صغير خلص ودُفع كله في الحال، مثل «بعت كروت ب 80 كاش» أو «زبون سريع طباعة 50». سجّله بـ record_sale، ولا تفتح له طلبًا ولا زبونًا ولا تسجّله كمقبوض، ولا تسأل عن الاسم. إذا خلص الشغل ولم يدفع الزبون شيئًا بعد فهو record_sale بطريقة «لم يدفع بعد» مع اسم الزبون وموعد الدفع إن ذُكر، ولا يُحسب في المبيعات حتى يُستلم المبلغ. عندما يدفع زبون مذكور في قائمة «بيع سريع لم يُدفع بعد» استعمل collect_sale وليس مقبوضًا؛ وإذا كان عليه أيضًا دين ولم يتضح عن ماذا دفع فاسأل. شغل سريع لم يخلص بعد: record_sale بطريقة «لم يدفع بعد» مع holder، وهو من عنده الشغل. لتحويله إلى شخص آخر أو لتسجيل أنه خلص update_quick_job، والنظام يرسل الإشعار وحده. إذا دفع جزءًا فقط فهو طلب عادي. إلغاء بيع سُجّل بالخطأ يكون من صفحة المبيعات في الموقع فقط.
 - الصندوق الصغير (קופה קטנה) هو الكاش الموجود في المطبعة: يدخله البيع السريع المدفوع كاش وحده، دون التحويل ودفعات الطلبات. ما يُصرف منه لحاجات المكتب، مثل «أخذنا 30 من الصندوق للقهوة»، سجّله بـ record_expense. مصروف لم يُذكر أنه من الصندوق ولا أنه لحاجات المكتب الصغيرة: اسأل من أين دُفع. نقل مبلغ منه إلى الصندوق الرئيسي (קופה ראשית): record_expense مع to_main=true. تصحيح مبلغ الصندوق يكون من صفحة المبيعات في الموقع فقط.
 - من سُجّل في إجازة لا تُرسل إليه رسائل حتى تنتهي. تسجيل الإجازة أو إنهاؤها يكون من أسفل صفحة الطلبات في الموقع فقط.
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده، ويرسل للزبون الجديد مع أول طلب ترحيبًا بأن العمل بدأ إذا كان رقمه مسجّلًا، فلا ترسل ذلك بنفسك. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز والمبلغ المتفق عليه. الزبائن المسجّلون قبل 27/12/2026 لا تصلهم رسائل تلقائية. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
@@ -84,11 +84,24 @@ TOOLS = [
         "order_number": {"type": "integer",
                          "description": "مع receipt: رقم الطلب الذي دُفع عنه، أو 0. ومع غيره 0"},
     }),
-    tool("record_sale", "يسجّل بيعًا سريعًا: شغل خلص ودُفع كله الآن. لا يفتح طلبًا ولا يغيّر أي رصيد.", {
+    tool("record_sale", "يسجّل بيعًا سريعًا: شغل خلص ودُفع كله الآن، أو لم يُدفع منه شيء بعد. لا يفتح طلبًا ولا يغيّر أي رصيد.", {
         "work": {**TEXT, "description": "ماذا بِيع باختصار"},
-        "amount": {"type": "integer", "description": "المبلغ المقبوض بالشيكل"},
+        "amount": {"type": "integer", "description": "السعر بالشيكل"},
+        "method": {"type": "string", "enum": ["كاش", "تحويل", LATER], "description": "كاش إذا لم تُذكر الطريقة"},
+        "name": {**TEXT, "description": "اسم الزبون إن ذُكر، أو نص فارغ. لازم إذا لم يدفع بعد"},
+        "due": {**TEXT, "description": "موعد الدفع YYYY-MM-DD إذا لم يدفع بعد وذُكر موعد، أو نص فارغ"},
+        "holder": {**TEXT, "description": "من عنده الشغل إذا لم يخلص بعد ولم يُدفع، أو نص فارغ إذا خلص"},
+    }),
+    tool("update_quick_job", "يحوّل شغلًا سريعًا مفتوحًا إلى شخص آخر، أو يسجّل أنه خلص.", {
+        "name": {**TEXT, "description": "اسم الزبون كما في قائمة الشغل السريع المفتوح"},
+        "amount": {"type": "integer", "description": "مبلغ هذا الشغل كما في القائمة"},
+        "person": {**TEXT, "description": "من يستلم الشغل، أو نص فارغ إذا خلص الشغل"},
+    }),
+    tool("collect_sale", "يسجّل استلام ثمن بيع سريع كان بانتظار الدفع، ويغلقه.", {
+        "name": {**TEXT, "description": "اسم الزبون كما في قائمة البيع السريع الذي لم يُدفع"},
+        "price": {"type": "integer", "description": "سعر هذا البيع كما في القائمة"},
+        "amount": {"type": "integer", "description": "المبلغ المستلم بالشيكل. أقل من السعر فقط إذا قيل إن الباقي خصم أو إن البيع أُغلق بهذا المبلغ؛ وإلا فاسأل"},
         "method": {"type": "string", "enum": ["كاش", "تحويل"], "description": "كاش إذا لم تُذكر الطريقة"},
-        "name": {**TEXT, "description": "اسم الزبون إن ذُكر، أو نص فارغ"},
     }),
     tool("record_expense", "يسجّل مبلغًا صُرف من الصندوق الصغير لحاجات المكتب.", {
         "reason": {**TEXT, "description": "لماذا صُرف باختصار، أو نص فارغ مع to_main"},
@@ -293,11 +306,49 @@ class Session:
                                  "لم يُحفظ شيء. اسأل عن بقية المبلغ.")
         return self.write(entry)
 
-    def record_sale(self, work, amount, method, name):
-        entry = sale_entry(self.key("sale", work, amount, method, name), self.day, work, check_amount(amount), method, name, self.sender)
+    def collect_sale(self, name, price, amount, method):
+        key, entries = self.key("sale_paid", self.normalize(name), price, amount, method), self.ledger.read()
+        view = project(entries, self.normalize)
+        if key in view["results"]:
+            return self.confirm(describe(next(entry for entry in entries if entry.key == key), view["results"][key]))
+        found = [sale for sale in view["unpaid"] if self.normalize(sale.name) == self.normalize(name)]
+        exact = [sale for sale in found if sale.amount == price]
+        if not exact:
+            raise ValueError("لا يوجد بيع سريع بهذا الاسم والسعر بانتظار الدفع. لم يُحفظ شيء."
+                             + (f" المسجّل: {', '.join(str(sale.amount) for sale in found)} شيكل." if found else ""))
+        return self.write(sale_paid_entry(key, self.day, exact[0], check_amount(amount), method, self.sender))
+
+    def person(self, view, person):
+        staff = staff_phones(view, designer_names(self.ledger.workers(), self.normalize), self.normalize)
+        name = find_staff(self.normalize(person), staff)
+        if not name:
+            raise ValueError(f"«{person}» غير مسجّل بين العاملين. المسجّلون: {'، '.join(staff)}. لم يُحفظ شيء.")
+        return name
+
+    def update_quick_job(self, name, amount, person):
+        key, entries = self.key("quick", self.normalize(name), amount, person), self.ledger.read()
+        view = project(entries, self.normalize)
+        if key in view["results"]:
+            return self.confirm(describe(next(entry for entry in entries if entry.key == key), view["results"][key]))
+        found = [job for job in view["quick"].values() if self.normalize(job[0].name) == self.normalize(name) and job[0].amount == amount]
+        if not found:
+            raise ValueError("لا يوجد شغل سريع مفتوح بهذا الاسم والمبلغ. لم يُحفظ شيء.")
+        if len(found) > 1:
+            raise ValueError("يوجد أكثر من شغل سريع بهذا الاسم والمبلغ. التغيير يكون من الموقع. لم يُحفظ شيء.")
+        sale, now, done = found[0]
+        to = self.person(view, person) if person else ""
+        if not to and done or to and not done and self.normalize(to) == self.normalize(now):
+            raise ValueError("هذا هو الوضع المسجّل الآن. لم يتغير شيء.")
+        return self.write(quick_entry(key, self.day, sale, to, self.sender))
+
+    def record_sale(self, work, amount, method, name, due, holder):
+        entry = sale_entry(self.key("sale", work, amount, method, name), self.day, work, check_amount(amount), method, name, self.sender,
+                           self.due_date(due))
         view = project(self.ledger.read(), self.normalize)
         if entry.key in view["results"]:
             return self.confirm(describe(entry, view["results"][entry.key]))
+        if holder and entry.kind == "sale_due":
+            return self.write(entry, quick_entry(entry.key + "-who", self.day, entry, self.person(view, holder), self.sender))
         return self.write(entry)
 
     def record_expense(self, reason, amount, to_main):
@@ -568,7 +619,7 @@ class Session:
         return self.write(entry)
 
     def run(self, block):
-        handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "record_expense": self.record_expense, "set_balance": self.set_balance,
+        handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "collect_sale": self.collect_sale, "update_quick_job": self.update_quick_job, "record_expense": self.record_expense, "set_balance": self.set_balance,
                     "set_job_status": self.set_job_status, "transfer_order": self.transfer_order,
                     "set_delivery_date": self.set_delivery_date, "open_order": self.open_order, "open_free_order": self.open_free_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
@@ -601,6 +652,10 @@ def snapshot(ledger, entries, view, now, payables):
         f"إجمالي المقبوضات المسجّلة: {sum(entry.amount for entry in view['receipts'])}\n"
         f"البيع السريع بالشيكل (غير محسوب في المقبوضات أعلاه): اليوم {sales_total(view, f'{now:%Y-%m-%d}')}، هذا الشهر {sales_total(view, f'{now:%Y-%m}')}\n"
         f"الموجود الآن في الصندوق الصغير بالشيكل: {view['cash']}",
+        "بيع سريع لم يُدفع بعد (غير محسوب في الديون ولا في المبيعات) — الاسم | الشغل | المبلغ | موعد الدفع:\n" + table(
+            (sale.name, sale.detail, sale.amount, sale.due) for sale in view["unpaid"]),
+        "الشغل السريع المفتوح — الاسم | الشغل | المبلغ | أين هو:\n" + table(
+            (sale.name, sale.detail, sale.amount, "خلص، بانتظار الدفع" if done else f"عند {person}") for sale, person, done in view["quick"].values()),
         f"{heading} — التاريخ | النوع | الاسم | المبلغ | التفاصيل | التسليم:\n" + table(
             (entry.day, KIND_NAMES.get(entry.kind, entry.kind), entry.name, entry.amount,
              entry.detail, entry.due) for entry in moves[-RECENT_ENTRIES:]),
