@@ -21,7 +21,7 @@ from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
-                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, find_order, is_order_command, is_task_command,
+                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
                     WORK_REQUESTS, task_reply, work_lines)
 from report import (CASH_REQUESTS, EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, SALES_REQUESTS, daily_report, evening_report,
@@ -73,7 +73,7 @@ LEDGER_HELP = (
     "طلب جديد | الاسم | التفاصيل | السعر | عربون 100 | 30/12/2026 | 0501234567\n"
     "(العربون والموعد والرقم اختيارية)\nتصليح | الاسم | التفاصيل\nبدون سعر | المطبعة | التفاصيل\nرقم | الاسم | 0501234567\n"
     "طلب 5 تصميم / طباعة / تحضير / تركيب / جاهز / تم التسليم / ملغي\n"
-    "طلب 5 تجميد\nطلب 5 رجوع للعمل\n"
+    "طلب 5 تجميد | السبب\nطلب 5 رجوع للعمل\n"
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
     "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nقائمة الشغل\nشغل: تصليح أو أي شغل بلا طلب، وكل واحد في سطر\nخلص شغل 3\nصفحة الطلبات\nالموقع\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
@@ -583,7 +583,7 @@ def send_notices(event_key, api_key, account_id, ask=True):
     ledger = sheet_ledger(spreadsheet_id)
     entries = ledger.read()
     saved = [entry for entry in entries if entry.key == event_key or entry.key.startswith(event_key + "-")]
-    if not any(entry.kind in {"order", "status", "receipt", "handler", "sale_moved", "sale_done"} for entry in saved):
+    if not any(entry.kind in {"order", "status", "receipt", "handler", "sale_moved", "sale_done", "frozen", "unfrozen"} for entry in saved):
         return []
     designers = designer_names(ledger.workers(), normalize_name)
     view = project(entries, normalize_name)
@@ -735,12 +735,18 @@ def site_order_change(site, job, form, event_key, phone):
                                                                   else "الموعد الجديد") + f" {board.day_text(due)}" + (f"، السبب: {why}" if why else ""), "", phone))
         due = next(entry.due for entry in ledger.read() if entry.key == event_key)
         return f"حُفظ الموعد. الطلب {number} الآن حتى {board.day_text(due)}."
+    if form.get("freeze") in {"1", "0"} and site.manager:  # the reason is kept exactly as written
+        if event_key not in site.view["results"]:
+            why = " — ".join(filter(None, (" ".join(form.get(name, "").split()) for name in ("reason", "why"))))
+            ledger.append(*freeze_entries(job, site.view, form["freeze"] == "1", event_key, site.today, phone, why))
+        entries = ledger.read()
+        view = project(entries, normalize_name)
+        why = view["reasons"].get(event_key, "")
+        return describe(next(entry for entry in entries if entry.key == event_key), view["results"][event_key]) + (f" السبب: {why}." if why else "")
     if form.get("stage") in board.STAGES:
         command = form["stage"]
     elif form.get("cancel") and site.manager:
         command = "ملغي"
-    elif form.get("freeze") in {"1", "0"} and site.manager:
-        command = "تجميد" if form["freeze"] == "1" else "رجوع للعمل"
     elif form.get("pay") and site.money(job):
         command = f"دفع {parse_amount(re.sub(r'[,٬ ]', '', form['pay']))} {'تحويل' if form.get('method') == 'تحويل' else 'كاش'}"
     elif re.fullmatch(r"\d{4}-\d\d-\d\d", form.get("due", "")):

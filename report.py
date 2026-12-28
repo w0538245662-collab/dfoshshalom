@@ -3,7 +3,7 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CASH, CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, stage_text, task_parts
+from ledger import CASH, CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, stage_text, task_parts, why_frozen
 from orders import pending, work_lines
 
 SALES_REQUESTS = {"المبيعات", "مبيعات", "مبيعات اليوم", "مبيعات الشهر", "البيع اليومي", "البيع الشهري", "البيع السريع", "كم مبيعات اليوم", "كم مبيعات الشهر", "كم بعنا اليوم", "كم بعنا هذا الشهر"}
@@ -174,7 +174,8 @@ def daily_report(ledger, view, today, payables, months, who):
         section("متأخر عن الموعد", jobs(late)),
         section("طلبات جديدة منذ أمس", jobs(new)),
         section("متابعة الطلبات حتى الإغلاق", followed[:15]),
-        *([section(f"طلبات مجمّدة ({len(view['frozen'])})", jobs([job for job in view["jobs"] if job.key in view["frozen"]]))] if view["frozen"] else []),
+        *([section(f"الطلبات المجمّدة ({len(view['frozen'])})", [f"• {order_label(job)} — {job.name}" + (f" — السبب: {why_frozen(job, view)}" if why_frozen(job, view) else "")
+                                                                  for job in view["jobs"] if job.key in view["frozen"]][:15])] if view["frozen"] else []),
         section("اتصالات التحصيل اليوم", calls),
         *([section(unpaid_title(view), unpaid_lines(view)[:10])] if view["unpaid"] else []),
         section("المال", money),

@@ -37,6 +37,7 @@ LATER = "لم يدفع بعد"  # the payment method of a quick sale that waits 
 CASH = "الصندوق الصغير"  # the cash in the shop: quick sales paid in cash, less office expenses
 TO_MAIN = "إلى الصندوق الرئيسي"
 SHOP = "المطبعة"  # the name on orders for the shop's own work
+WHY_FROZEN = "سبب التجميد: "  # how the note with the reason starts, after the order's number
 REPAIR = "تصليح: "  # how the work of a repair starts
 DELIVERED, CANCELLED = "تم التسليم", "ملغي"
 JOB_STATUSES = ("جديد", "تصميم", "تنفيذ", "طباعة", "تحضير", "جاهز", "تركيب", DELIVERED, CANCELLED)
@@ -307,6 +308,7 @@ def project(entries, normalize):
     handlers = {}  # order key -> who follows the order until it is paid
     given = {}  # order key -> its stage when it was handed to that person
     updates = {}  # order key -> day of the last change
+    reasons = {}  # key of the entry that froze an order -> why
     frozen = {}  # order key -> the entry that froze it; any later stage brings it back to work
     tasks = {}  # number -> open task
     sales = {}  # key -> quick sale that was not taken back
@@ -385,6 +387,8 @@ def project(entries, normalize):
                     if stage != statuses[job.key]:
                         statuses[job.key] = stage
                         history[job.key].append((stage, entry.day))
+        if entry.kind == "note" and entry.key.endswith("+why") and WHY_FROZEN in entry.detail:
+            reasons[entry.key.removesuffix("+why")] = entry.detail.partition(WHY_FROZEN)[2]
         if entry.kind in {"frozen", "unfrozen"}:
             job = next((job for job in jobs if job.kind == "order" and job.detail == entry.detail and normalize(job.name) == key), None)
             if job:
@@ -462,7 +466,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, frozen=frozen, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, cash=counted + sum(moved.values()))
 
@@ -482,9 +486,15 @@ def stage_text(job, view):
     return view["statuses"][job.key] + ("، مجمّد" if job.key in view["frozen"] else "")
 
 
+def why_frozen(job, view):
+    """The reason an order is frozen now, or an empty text."""
+    return view["reasons"].get(view["frozen"][job.key].key, "") if job.key in view["frozen"] else ""
+
+
 def job_line(job, view):
     due = view["dues"].get(job.key)
     return (f"{job.name} — {order_label(job)} — {free_text(job) if free(job) else f'{job.amount:,} ₪'} — الحالة: {stage_text(job, view)}"
+            + (f" — سبب التجميد: {why_frozen(job, view)}" if why_frozen(job, view) else "")
             + (f" — التسليم {job.due}" if job.due else "")
             + (f" — الباقي {due:,} ₪" if due else "")
             + (f" — عند {view['handlers'][job.key]}" if job.key in view["handlers"] else ""))

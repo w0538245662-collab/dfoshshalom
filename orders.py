@@ -4,7 +4,7 @@ import re
 from datetime import date, timedelta
 
 from ledger import (CANCELLED, DELIVERED, JOB_STATUSES, ORDER_RECEIPT, REPAIR, SHOP, Entry, describe, first_stage, free, free_text, is_open, job_line, order_label,
-                    order_number, order_work, parse_amount, parse_due, project, stage_text, task_parts)
+                    order_number, order_work, parse_amount, parse_due, project, stage_text, task_parts, why_frozen, WHY_FROZEN)
 
 # The people who run the shop; anyone else is a customer or a worker.
 ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
@@ -40,7 +40,8 @@ OWN_PAYMENT = re.compile(rf"{CUSTOMER}\s+{PAYS}\s+(?:{ALL}|{SUM}){BY}(?:\s+(?:ع
 # Closing says both things at once: the work is with the customer and all the money was received.
 CLOSE = re.compile(rf"{N}\s+(?:مغلق|اغلاق|سكر|سكرنا|تسكر|تسكير|סגור|סגורה|נסגר|נסגרה|לסגור|סגירה)")
 DELIVERY_DATE = re.compile(rf"{N}\s+(?:تسليم|موعد التسليم|موعد تسليم|מסירה)\s+(\S+)")
-FREEZE = re.compile(rf"{N}\s+(?:تجميد|مجمد|جمد|جمده|توقيف مؤقت)|(?:تجميد|جمد)\s+{N}")
+# "طلب 5 تجميد | السبب", or the reason said right after it.
+FREEZE = re.compile(rf"(?:{N}\s+(?:تجميد|مجمد|جمد|جمده|توقيف مؤقت)|(?:تجميد|جمد)\s+{N})(?:(?:\s*\|\s*|\s+(?=لان|بسبب|الزبون\s))(?P<why>.{{2,300}}))?")
 UNFREEZE = re.compile(rf"{N}\s+(?:رجوع للعمل|ارجاع للعمل|رجع للعمل|فك التجميد|الغاء التجميد)|(?:فك تجميد|الغاء تجميد)\s+{N}")
 FOLLOW = r"(?:המשך טיפול|استمرار متابعة|استمرار المتابعة|متابعة مع|متابعة عند)"
 TRANSFERS = (
@@ -143,14 +144,16 @@ def transfer_entry(job, person, view, staff, designers, key, day, sender, normal
     return Entry(key, day, "handler", job.name, 0, f"{stage} | {name} | {job.detail}", "", sender)
 
 
-def freeze_entry(job, view, freeze, key, day, sender):
-    """Stops the work on an order for now, or brings it back to the same stage."""
+def freeze_entries(job, view, freeze, key, day, sender, why=""):
+    """The rows that stop the work on an order until further notice, with the reason, or bring it back to the same stage."""
     number = order_number(job)
     if not is_open(job, view) or view["statuses"][job.key] == DELIVERED:
         raise ValueError(f"الطلب {number} مسلّم أو مغلق أو ملغي. لم يتغير شيء.")
     if freeze == (job.key in view["frozen"]):
         raise ValueError(f"الطلب {number} مجمّد من قبل." if freeze else f"الطلب {number} ليس مجمّدًا. لم يتغير شيء.")
-    return Entry(key, day, "frozen" if freeze else "unfrozen", job.name, 0, job.detail, "", sender)
+    why = " ".join(why.split())[:300]
+    return [Entry(key, day, "frozen" if freeze else "unfrozen", job.name, 0, job.detail, "", sender)] + (
+        [Entry(key + "+why", day, "note", job.name, 0, f"طلب رقم {number}: {WHY_FROZEN}{why}", "", sender)] if freeze and why else [])
 
 
 def daily_tasks(view, designers, today, normalize):
@@ -215,7 +218,7 @@ def card(job, view):
         lines.append(f"الباقي على الطلب: {view['dues'][job.key]:,} ₪")
     if job.due:
         lines.append(f"موعد التسليم: {job.due}")
-    lines.append(f"الحالة: {stage_text(job, view)}" + ("" if is_open(job, view) or status == CANCELLED else " — مغلق" if free(job) else " — مغلق ومدفوع"))
+    lines.append(f"الحالة: {stage_text(job, view)}" + (f"، السبب: {why_frozen(job, view)}" if why_frozen(job, view) else "") + ("" if is_open(job, view) or status == CANCELLED else " — مغلق" if free(job) else " — مغلق ومدفوع"))
     if job.key in view["handlers"] and is_open(job, view):
         lines.append(f"عند: {view['handlers'][job.key]}")
     lines.append("المراحل: " + " ← ".join(f"{stage} {day}" for stage, day in view["history"][job.key]))
@@ -242,7 +245,7 @@ def order_list(kind, view, today):
         "tomorrow": ("تسليم غدًا", [job for job in working if job.due == tomorrow]),
         "unpaid": ("تم التسليم ولم يُدفع كاملًا", unpaid),
     }
-    groups["frozen"] = ("مجمّد", [job for job in jobs if job.key in view["frozen"]])
+    groups["frozen"] = ("الطلبات المجمّدة", [job for job in jobs if job.key in view["frozen"]])
     for stage in dict.fromkeys(view["statuses"][job.key] for job in working):
         groups[stage] = (f"مرحلة: {stage}", [job for job in working if view["statuses"][job.key] == stage])
     if kind != "summary":
@@ -484,6 +487,23 @@ def notices(entries, view, designers, normalize, known=None, former=frozenset())
                     + ("\nعند استلام المبلغ سجّله من الموقع، في صفحة المبيعات." if done else
                        "\nعند الانتهاء، أو لتحويله إلى شخص آخر: افتح الموقع. اكتب «الموقع» ليصلك الرابط."))
             result.append((entry, phone, text, "المسؤول " + next((name for name, number in staff.items() if number == phone), person)))
+        if entry.kind in {"frozen", "unfrozen"}:
+            job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == entry.detail
+                        and normalize(job.name) == normalize(entry.name)), None)
+            if job is None or (job.key in view["frozen"]) != (entry.kind == "frozen"):
+                continue
+            phone, person = responsible(job, view, staff, designers, normalize)
+            if phone == entry.source:
+                continue
+            number, stage = order_number(job), view["statuses"][job.key]
+            by = next((name for name, known_phone in staff.items() if known_phone == entry.source), "")
+            hidden, why = is_crew(phone, view, designers, normalize) or stage == "تصميم", why_frozen(job, view)
+            why = without_money(why) if hidden else why
+            result.append((entry, phone, (
+                f"مطبعة السلام — توقف العمل على طلب {number} حتى إشعار آخر" if entry.kind == "frozen" else f"مطبعة السلام — ارجع إلى العمل على طلب {number}")
+                + f"\nالزبون: {job.name}\nالشغل: {without_money(order_work(job)) if hidden else order_work(job)}\nالمرحلة: {stage}"
+                + (f"\nالسبب: {why}" if why else "") + (f"\nمن: {by}" if by else "")
+                + ("\nعندما يرجع الطلب إلى العمل تصلك رسالة." if entry.kind == "frozen" else f"\nموعد التسليم: {job.due or 'غير محدد'}"), f"المسؤول {person}"))
         if entry.kind == "handler":
             stage, person, detail = entry.detail.split(" | ", 2)
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail
@@ -707,11 +727,12 @@ def order_reply(query, ledger, view, event_key, sender, today, normalize):
     if event_key not in view["results"]:
         if match.re in (FREEZE, UNFREEZE):
             try:
-                entry = freeze_entry(job, view, match.re is FREEZE, event_key, today, sender)
+                rows = freeze_entries(job, view, match.re is FREEZE, event_key, today, sender, match.groupdict().get("why") or "")
             except ValueError as error:
                 return str(error)
-            ledger.append(entry)
-            return describe(entry, project(ledger.read(), normalize)["results"][event_key])
+            ledger.append(*rows)
+            view = project(ledger.read(), normalize)
+            return describe(rows[0], view["results"][event_key]) + (f" السبب: {why_frozen(job, view)}." if why_frozen(job, view) else "")
         if match.re is DELIVERY_DATE:
             if not pending(job, view):
                 return f"الطلب {order_number(job)} {'مجمّد' if job.key in view['frozen'] else 'مسلّم أو ملغي'}. لم يتغير شيء."

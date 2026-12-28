@@ -14,13 +14,14 @@ from html import escape
 from urllib.parse import quote
 
 from orders import without_money
-from ledger import CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, order_work, sales_total, stage_text, task_parts
+from ledger import CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
 # The shop's own WhatsApp number, with the word that asks for a login link already typed.
 ASK_LINK = "https://wa.me/972542777732?text=" + quote("الموقع")
 SESSION_SECONDS = 365 * 24 * 3600
+FREEZE_REASONS = ("الزبون أوقف العمل", "الزبون لم يدفع العربون", "بانتظار رد من الزبون", "بانتظار مواد أو تجهيزات")
 STAGES = ("تصميم", "تنفيذ", "طباعة", "تحضير", "جاهز", "تركيب", DELIVERED)
 NEXT = {
     "تصميم": ("طباعة", "تحضير"),
@@ -304,14 +305,22 @@ class Site:
         return self.form(f"/site/order/{number}", hidden + (
             f'<button name="freeze" value="0" data-confirm="إرجاع طلب {number} إلى العمل في مرحلة {self.view["statuses"][job.key]}؟">إرجاع طلب {number} إلى العمل</button>'
             if job.key in self.view["frozen"] else
-            f'<button class="plain" name="freeze" value="1" data-confirm="تجميد طلب {number}؟ يتوقف الشغل عليه حتى ترجعه، ويبقى حساب الزبون كما هو.">تجميد طلب {number}</button>'))
+            '<div class="row"><label>لماذا يتوقف الشغل؟<select name="reason" required><option value="">اختر السبب</option>'
+            + "".join(f"<option>{reason}</option>" for reason in FREEZE_REASONS) + '<option value=" ">سبب آخر</option></select></label>'
+            '<label>تفاصيل السبب، إن أردت<input name="why" maxlength="200"></label>'
+            f'<button class="plain" name="freeze" value="1" data-confirm="تجميد طلب {number}؟ يتوقف الشغل عليه حتى ترجعه، ويبقى حساب الزبون كما هو.">تجميد طلب {number}</button></div>'))
+
+    def why(self, job):
+        """Why an order is frozen, as this person may read it."""
+        reason = why_frozen(job, self.view)
+        return escape(reason if self.money(job) else without_money(reason))
 
     def due(self, job):
         """The delivery date; an order past its date, or given more time, says that it is still being worked on."""
         if self.view["statuses"][job.key] in {DELIVERED, CANCELLED}:
             return ""
         if job.key in self.view["frozen"]:
-            return f'<span class="soon">مجمّد منذ {day_text(self.view["frozen"][job.key].day)}، في مرحلة {self.view["statuses"][job.key]}</span>'
+            return f'<span class="soon">مجمّد منذ {day_text(self.view["frozen"][job.key].day)}، في مرحلة {self.view["statuses"][job.key]}</span>' + (f"<span>السبب: {self.why(job)}</span>" if self.why(job) else "")
         first = next((entry.due for entry in self.entries if entry.due and (entry.key == job.key or entry.kind == "reschedule"
                       and entry.detail == job.detail and self.normalize(entry.name) == self.normalize(job.name))), "")
         return self.when(job.due) + ("" if not job.due or job.due <= first and job.due >= self.today else '<span class="soon">ما زال قيد العمل'
@@ -413,7 +422,7 @@ class Site:
             due = self.view["promises"][key].due if key in self.view["promises"] else ""
             orders = [job for job in self.view["jobs"] if order_number(job) and self.view["dues"].get(job.key) and self.normalize(job.name) == key]
             other = balance - sum(self.view["dues"][job.key] for job in orders)
-            facts = "".join(f'<li><a href="/site/order/{order_number(job)}">طلب {order_number(job)}</a> — {escape(order_work(job))}<br>{escape(stage_text(job, self.view))}. '
+            facts = "".join(f'<li><a href="/site/order/{order_number(job)}">طلب {order_number(job)}</a> — {escape(order_work(job))}<br>{escape(stage_text(job, self.view))}{" (" + self.why(job) + ")" if self.why(job) else ""}. '
                             f'السعر {job.amount:,} ₪، دفع {job.amount - self.view["dues"][job.key]:,} ₪، الباقي {self.view["dues"][job.key]:,} ₪</li>' for job in orders) + (f"<li>{'ديون أخرى' if orders else 'دين مسجّل بلا طلب'}: {other:,} ₪</li>" if other > 0 else "")
             got, phone = [row for row in self.view["receipts"] if row.kind == "receipt" and self.normalize(row.name) == key], self.view["phones"].get(key)
             info = (f'<span>الهاتف <a href="tel:0{phone[4:]}" dir="ltr">0{phone[4:]}</a></span>' if phone else "<span>الهاتف غير مسجّل</span>") + (
@@ -532,7 +541,7 @@ class Site:
         base = "/site/mine" if self.back == "mine" else "/site"
         part = part if re.fullmatch(r"quick|tasks|coming|frozen|s[0-9]", part) else ""
         self.back += f"-{part}" if part else ""
-        names = {"quick": "شغل سريع", "tasks": "أعمال أخرى بدون طلب", "coming": "قادم من التصميم", "frozen": "طلبات مجمّدة"}
+        names = {"quick": "شغل سريع", "tasks": "أعمال أخرى بدون طلب", "coming": "قادم من التصميم", "frozen": "الطلبات المجمّدة"}
         jobs = [job for job in self.view["jobs"] if is_open(job, self.view) and self.visible(job)]
         frozen = [job for job in jobs if job.key in self.view["frozen"] and (not mine or self.holds(job))]
         jobs = [job for job in jobs if job.key not in self.view["frozen"]]
@@ -565,8 +574,8 @@ class Site:
                 parts.append((f"s{index}", f'<h2 id="s{index}">{escape(names[f"s{index}"])} <span>({len(chosen)})</span></h2>'
                               f'<div class="grid">{"".join(map(self.card, chosen))}</div>'))
         if frozen:
-            tiles.append(f'<a href="{base}?s=frozen" style="background:#5b7083"><strong>{len(frozen)}</strong>مجمّد</a>')
-            parts.append(("frozen", f'<h2 id="frozen">طلبات مجمّدة <span>({len(frozen)})</span></h2><p class="empty">الشغل عليها متوقف الآن، وحساب الزبون كما هو.</p>'
+            tiles.append(f'<a href="{base}?s=frozen" style="background:#5b7083"><strong>{len(frozen)}</strong>الطلبات المجمّدة</a>')
+            parts.append(("frozen", f'<h2 id="frozen">الطلبات المجمّدة <span>({len(frozen)})</span></h2><p class="empty">الشغل عليها متوقف الآن، وحساب الزبون كما هو.</p>'
                           f'<div class="grid">{"".join(map(self.card, frozen))}</div>'))
         coming = self.coming() if self.crew else []
         if coming:
@@ -627,7 +636,7 @@ class Site:
             parts.append(f'<p class="empty" data-seen="{escape(handed.key)}">في مسؤوليتك. حوّله إليك {escape(self.person(handed.source))} في {day_text(handed.day)}.</p>')
         parts.append("<p>هذا الطلب ملغي.</p>" if stage == CANCELLED else f'<ul class="steps">{steps}</ul>')
         if frozen:
-            parts.append(f'<div class="flash"><b>هذا الطلب مجمّد منذ {day_text(frozen.day)}</b>، جمّده {escape(self.person(frozen.source))}. الشغل عليه متوقف.{self.freeze(job)}</div>')
+            parts.append(f'<div class="flash"><b>هذا الطلب مجمّد منذ {day_text(frozen.day)}</b>، جمّده {escape(self.person(frozen.source))}. الشغل عليه متوقف حتى إشعار آخر.{"<br>السبب: " + self.why(job) if self.why(job) else ""}{self.freeze(job)}</div>')
         if not opened and stage != CANCELLED:
             parts.append("<p>هذا الطلب مغلق.</p>" if free(job) else "<p>هذا الطلب مغلق: تم التسليم والدفع بالكامل.</p>")
         parts.append('<div class="box"><dl>' + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in facts) + "</dl></div>")
@@ -663,7 +672,7 @@ class Site:
                 '<button class="plain">حفظ</button>')) + "</div>" + self.changes(job, path, stage))
         hold = "" if frozen else self.freeze(job)
         if hold:
-            parts.append(f'<div class="box"><h2>توقف الشغل مؤقتًا؟</h2>{hold}<p class="empty">الطلب المجمّد لا يُلغى، ولا تصل عنه تذكيرات. ترجعه إلى العمل متى أردت.</p></div>')
+            parts.append(f'<div class="box"><h2>توقف الشغل مؤقتًا؟</h2>{hold}<p class="empty">الطلب المجمّد لا يُلغى، ولا تصل عنه تذكيرات. تصل رسالة إلى من عنده الطلب عند التجميد وعند الرجوع، ولا تصل إلى الزبون.</p></div>')
         notes = self.notes(job)
         if notes:
             parts.append('<div class="box"><h2>تفاصيل وملاحظات</h2><ul class="log">'
@@ -695,7 +704,9 @@ class Site:
         about = re.compile(rf"طلب رقم {order_number(job)}(?!\d)\s*:?\s*")
         notes = [about.sub("", entry.detail, count=1) for entry in reversed(self.entries)
                  if entry.kind == "note" and about.search(entry.detail)]
-        return list(filter(None, map(without_money, notes))) if self.crew else notes
+        if self.crew:
+            return list(filter(None, map(without_money, notes)))
+        return [note for note in notes if self.money(job) or not note.startswith(WHY_FROZEN) or without_money(note)]
 
     def timeline(self, job, money):
         lines, key = [], self.normalize(job.name)

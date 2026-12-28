@@ -11,7 +11,7 @@ from datetime import date
 from functools import lru_cache
 
 from ledger import (JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
-from orders import (ALLOWED_SENDERS, freeze_entry, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
+from orders import (ALLOWED_SENDERS, freeze_entries, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
 MODEL = "claude-opus-5-6"
@@ -46,7 +46,7 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - الصندوق الصغير (קופה קטנה) هو الكاش الموجود في المطبعة: يدخله البيع السريع المدفوع كاش وحده، دون التحويل ودفعات الطلبات. ما يُصرف منه لحاجات المكتب، مثل «أخذنا 30 من الصندوق للقهوة»، سجّله بـ record_expense. مصروف لم يُذكر أنه من الصندوق ولا أنه لحاجات المكتب الصغيرة: اسأل من أين دُفع. نقل مبلغ منه إلى الصندوق الرئيسي (קופה ראשית): record_expense مع to_main=true. تصحيح مبلغ الصندوق يكون من صفحة المبيعات في الموقع فقط.
 - من سُجّل في إجازة لا تُرسل إليه رسائل حتى تنتهي. تسجيل الإجازة أو إنهاؤها يكون من أسفل صفحة الطلبات في الموقع فقط.
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده، ويرسل للزبون الجديد مع أول طلب ترحيبًا بأن العمل بدأ إذا كان رقمه مسجّلًا، فلا ترسل ذلك بنفسك. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز والمبلغ المتفق عليه. الزبائن المسجّلون قبل 27/12/2026 لا تصلهم رسائل تلقائية. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
-- مراحل الطلب: تصميم (عند المصمم)، ثم طباعة، أو تحضير إذا كان الشغل قارمة أو يحتاج تجهيزًا، ثم تركيب (بانتظار التركيب عند الزبون)، ثم تم التسليم (ومنه تم التركيب). «تنفيذ» عند العمال بدون تحديد طباعة أو تحضير. «جاهز» فقط لشغل يستلمه الزبون بنفسه. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة. إيقاف الشغل مؤقتًا على طلب ليس إلغاء ولا مرحلة: freeze_order، ويبقى حساب الزبون كما هو، وبه أيضًا يرجع الطلب إلى العمل.
+- مراحل الطلب: تصميم (عند المصمم)، ثم طباعة، أو تحضير إذا كان الشغل قارمة أو يحتاج تجهيزًا، ثم تركيب (بانتظار التركيب عند الزبون)، ثم تم التسليم (ومنه تم التركيب). «تنفيذ» عند العمال بدون تحديد طباعة أو تحضير. «جاهز» فقط لشغل يستلمه الزبون بنفسه. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة. إيقاف الشغل مؤقتًا على طلب ليس إلغاء ولا مرحلة: freeze_order، ويبقى حساب الزبون كما هو، وبه أيضًا يرجع الطلب إلى العمل. اكتب السبب إن ذُكر، ولا تؤخر التجميد للسؤال عنه. النظام يخبر من عنده الطلب وحده.
 - كل طلب يتابعه شخص حتى يُدفع كل المبلغ. لتحويله إلى شخص آخر transfer_order، ولتغيير موعد التسليم set_delivery_date. «الطلب مغلق» تعني أنه سُلّم ودُفع كاملًا: سجّل الباقي كمقبوض عليه ثم «تم التسليم». وإذا دفع الزبون كل الباقي وكان الطلب بعد مرحلة التصميم فسجّل المقبوض ثم «تم التسليم» أيضًا.
 - إذا كانت الدفعة عن طلب محدد فضع رقمه في order_number، وطريقة الدفع إن ذُكرت (نقدا، تحويل بنكي) في detail. إذا كان على الزبون أكثر من طلب غير مدفوع ولم يتضح أيها المقصود فاسأل.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
@@ -138,6 +138,7 @@ TOOLS = [
     tool("freeze_order", "يجمّد طلبًا: يتوقف الشغل عليه مؤقتًا دون إلغائه ودون تغيير حساب الزبون، أو يرجعه إلى العمل في المرحلة نفسها.", {
         "order_number": {"type": "integer"},
         "freeze": {"type": "boolean", "description": "true للتجميد، false للإرجاع إلى العمل"},
+        "reason": {**TEXT, "description": "سبب التجميد إن ذُكر، مثل: الزبون أوقف العمل، أو لم يدفع العربون. غير ذلك نص فارغ"},
     }),
     tool("set_delivery_date", "يغيّر موعد تسليم طلب مفتوح.", {
         "order_number": {"type": "integer"},
@@ -431,14 +432,14 @@ class Session:
         return self.write(transfer_entry(job, person, view, staff_phones(view, designers, self.normalize), designers,
                                          key, self.day, self.sender, self.normalize))
 
-    def freeze_order(self, order_number, freeze):
+    def freeze_order(self, order_number, freeze, reason):
         view, key = project(self.ledger.read(), self.normalize), self.key("freeze", order_number, bool(freeze))
         if key in view["results"]:
             return self.confirm(describe(next(entry for entry in self.ledger.read() if entry.key == key), view["results"][key]))
         job = find_order(view, order_number)
         if job is None:
             raise ValueError(f"لا يوجد طلب برقم {order_number}.")
-        return self.write(freeze_entry(job, view, bool(freeze), key, self.day, self.sender))
+        return self.write(*freeze_entries(job, view, bool(freeze), key, self.day, self.sender, reason))
 
     def set_delivery_date(self, order_number, day):
         view = project(self.ledger.read(), self.normalize)
