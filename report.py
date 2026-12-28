@@ -3,10 +3,11 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, task_parts
+from ledger import CASH, CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, task_parts
 from orders import pending, work_lines
 
 SALES_REQUESTS = {"المبيعات", "مبيعات", "مبيعات اليوم", "مبيعات الشهر", "البيع اليومي", "البيع الشهري", "البيع السريع", "كم مبيعات اليوم", "كم مبيعات الشهر", "كم بعنا اليوم", "كم بعنا هذا الشهر"}
+CASH_REQUESTS = {"الصندوق", "الصندوق الصغير", "صندوق", "كم في الصندوق", "كم بالصندوق", "رصيد الصندوق", "المصروفات", "مصروفات اليوم", "קופה קטנה", "קופה"}
 REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
 EVENING_REQUESTS = {"ملخص اليوم", "انجازات اليوم", "شو انجزنا اليوم", "تحديثات اليوم"}
 DAYS_AHEAD = 21
@@ -27,6 +28,19 @@ def sales_text(view, today):
     lines = [f"و{len(lines) - 30} قبلها"] + lines[-30:] if len(lines) > 30 else lines
     return (f"*البيع السريع اليوم ({len(sold)}): {sales_total(view, now):,} ₪*\n" + ("\n".join(lines) or "لا يوجد")
             + f"\n\nمنذ أول الشهر: {sales_total(view, now[:7]):,} ₪")
+
+
+def spent(view, start):
+    return sum(entry.amount for entry in view["expenses"] if entry.day.startswith(start))
+
+
+def cash_text(view, today):
+    """What the petty cash holds now, and the expenses of the day and the month."""
+    now = today.isoformat()
+    lines = [f"• {entry.detail}: {entry.amount:,} ₪" for entry in view["expenses"] if entry.day == now][-30:]
+    return (f"*{CASH}: {view['cash']:,} ₪*\nصُرف اليوم: {spent(view, now):,} ₪" + "".join("\n" + line for line in lines)
+            + f"\nصُرف هذا الشهر: {spent(view, now[:7]):,} ₪"
+            + f"\nنُقل إلى الصندوق الرئيسي هذا الشهر: {sum(entry.amount for entry in view['returned'] if entry.day.startswith(now[:7])):,} ₪")
 
 
 def next_day(today, day):
@@ -134,6 +148,7 @@ def daily_report(ledger, view, today, payables, months, who):
 
     money = [f"المقبوض منذ أمس: {received:,} ₪", f"ديون الزبائن: {sum(item[1] for item in debts.values()):,} ₪"] + bank
     if sales_total(view, now[:7]):
+        money.insert(1, f"{CASH}: {view['cash']:,} ₪")
         money.insert(1, f"البيع السريع هذا الشهر: {sales_total(view, now[:7]):,} ₪")
     money += [f"• {when.isoformat()} — {name}: {amount:,} ₪" for when, name, amount in soon]
     if soon:
@@ -226,6 +241,10 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
              section("إنجازات اليوم", limited(moved, 25)),
              section("طلبات جديدة اليوم", limited(new)),
              section("المقبوض اليوم" + (f": {total:,} ₪" if total else ""), limited(received)),
+             *([section(CASH, [f"فيه الآن: {view['cash']:,} ₪"] + limited(
+                 [f"• صُرف — {short(entry.detail)}: {entry.amount:,} ₪" for entry in view["expenses"] if entry.day == now]
+                 + [f"• نُقل إلى الصندوق الرئيسي: {entry.amount:,} ₪" for entry in view["returned"] if entry.day == now]))]
+               if view["cash"] or view["expenses"] or view["sales"] else []),
              section("تحديثات أخرى", limited(updates)),
              section("ما زال مفتوحًا", limited(still, 25)),
              section("تسليم غدًا", limited(due))]

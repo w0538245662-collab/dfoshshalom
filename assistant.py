@@ -10,7 +10,7 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import (JOB_STATUSES, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, sale_entry, sales_total, task_parts)
+from ledger import (JOB_STATUSES, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, sale_entry, sales_total, task_parts)
 from orders import (ALLOWED_SENDERS, collection_list, designer_names, find_order, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
@@ -24,7 +24,7 @@ KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
     "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "reschedule": "موعد تسليم جديد",
-    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ",
+    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -43,6 +43,8 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
 - شغل بلا سعر هو أيضًا طلب له رقم: افتحه بـ open_free_order. التصليح أو التعديل لشغل سابق لزبون: repair=true واسم الزبون، ويذهب إلى التنفيذ. شغل للمطبعة نفسها، مثل تصميم باب المطبعة: repair=false والاسم «المطبعة»، ويبدأ عند المصمم. لا يتغير حساب أحد، ولا تسأل عن السعر. إذا كان شغلًا جديدًا لزبون ولم يُذكر سعره فهو ليس من هذا النوع، فاسأل عن السعر. add_task فقط لمهمة ليست تصليحًا ولا تصميمًا ولا إنتاجًا، مثل شراء مواد، وعند انتهائها finish_task. لا تحفظ شغلًا مطلوبًا كملاحظة. قائمة الشغل تعني الطلبات المفتوحة وهذه المهام معًا.
 - البيع السريع: شغل صغير خلص ودُفع كله في الحال، مثل «بعت كروت ب 80 كاش» أو «زبون سريع طباعة 50». سجّله بـ record_sale، ولا تفتح له طلبًا ولا زبونًا ولا تسجّله كمقبوض، ولا تسأل عن الاسم. إذا بقي مبلغ أو لم يخلص الشغل فهو طلب عادي. إلغاء بيع سُجّل بالخطأ يكون من صفحة المبيعات في الموقع فقط.
+- الصندوق الصغير (קופה קטנה) هو الكاش الموجود في المطبعة: يدخله البيع السريع المدفوع كاش وحده، دون التحويل ودفعات الطلبات. ما يُصرف منه لحاجات المكتب، مثل «أخذنا 30 من الصندوق للقهوة»، سجّله بـ record_expense. مصروف لم يُذكر أنه من الصندوق ولا أنه لحاجات المكتب الصغيرة: اسأل من أين دُفع. نقل مبلغ منه إلى الصندوق الرئيسي (קופה ראשית): record_expense مع to_main=true. تصحيح مبلغ الصندوق يكون من صفحة المبيعات في الموقع فقط.
+- من سُجّل في إجازة لا تُرسل إليه رسائل حتى تنتهي. تسجيل الإجازة أو إنهاؤها يكون من أسفل صفحة الطلبات في الموقع فقط.
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده، ويرسل للزبون الجديد مع أول طلب ترحيبًا بأن العمل بدأ إذا كان رقمه مسجّلًا، فلا ترسل ذلك بنفسك. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز والمبلغ المتفق عليه. الزبائن المسجّلون قبل 27/12/2026 لا تصلهم رسائل تلقائية. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
 - مراحل الطلب: تصميم (عند المصمم)، ثم طباعة، أو تحضير إذا كان الشغل قارمة أو يحتاج تجهيزًا، ثم تركيب (بانتظار التركيب عند الزبون)، ثم تم التسليم (ومنه تم التركيب). «تنفيذ» عند العمال بدون تحديد طباعة أو تحضير. «جاهز» فقط لشغل يستلمه الزبون بنفسه. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة.
 - كل طلب يتابعه شخص حتى يُدفع كل المبلغ. لتحويله إلى شخص آخر transfer_order، ولتغيير موعد التسليم set_delivery_date. «الطلب مغلق» تعني أنه سُلّم ودُفع كاملًا: سجّل الباقي كمقبوض عليه ثم «تم التسليم». وإذا دفع الزبون كل الباقي وكان الطلب بعد مرحلة التصميم فسجّل المقبوض ثم «تم التسليم» أيضًا.
@@ -87,6 +89,11 @@ TOOLS = [
         "amount": {"type": "integer", "description": "المبلغ المقبوض بالشيكل"},
         "method": {"type": "string", "enum": ["كاش", "تحويل"], "description": "كاش إذا لم تُذكر الطريقة"},
         "name": {**TEXT, "description": "اسم الزبون إن ذُكر، أو نص فارغ"},
+    }),
+    tool("record_expense", "يسجّل مبلغًا صُرف من الصندوق الصغير لحاجات المكتب.", {
+        "reason": {**TEXT, "description": "لماذا صُرف باختصار، أو نص فارغ مع to_main"},
+        "amount": {"type": "integer", "description": "المبلغ بالشيكل"},
+        "to_main": {"type": "boolean", "description": "true فقط إذا نُقل المبلغ إلى الصندوق الرئيسي ولم يُصرف"},
     }),
     tool("open_order", "يفتح بطاقة طلب شغل جديد ويضيف سعره إلى رصيد الزبون.", {
         "name": {**TEXT, "description": "اسم الزبون الكامل كما هو مسجّل"},
@@ -292,6 +299,13 @@ class Session:
         if entry.key in view["results"]:
             return self.confirm(describe(entry, view["results"][entry.key]))
         return self.write(entry)
+
+    def record_expense(self, reason, amount, to_main):
+        key, view = self.key("cash_out", reason, amount, to_main), project(self.ledger.read(), self.normalize)
+        if key in view["results"]:
+            entry = next(entry for entry in self.ledger.read() if entry.key == key)
+            return self.confirm(describe(entry, view["results"][key]))
+        return self.write(expense_entry(key, self.day, reason, check_amount(amount), self.sender, view, to_main))
 
     def order(self, view, number, name):
         job = find_order(view, number)
@@ -510,6 +524,9 @@ class Session:
             phone = view["phones"].get(self.normalize(name))
         if not phone:
             raise ValueError(f"رقم {name} غير مسجّل. لم تُرسل الرسالة. اطلب رقمه.")
+        away = on_holiday(view, phone, self.day)
+        if away:
+            raise ValueError(f"{name} في إجازة حتى {away[1]}، والرسائل إليه متوقفة. لم تُرسل الرسالة.")
         entry = Entry(self.key("message", phone, text), self.day, "note", name, 0,
                       f"رسالة واتساب أُرسلت إليه: {' '.join(text.split())}", "", self.sender)
         if entry.key in view["results"]:
@@ -551,7 +568,7 @@ class Session:
         return self.write(entry)
 
     def run(self, block):
-        handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "set_balance": self.set_balance,
+        handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "record_expense": self.record_expense, "set_balance": self.set_balance,
                     "set_job_status": self.set_job_status, "transfer_order": self.transfer_order,
                     "set_delivery_date": self.set_delivery_date, "open_order": self.open_order, "open_free_order": self.open_free_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
@@ -582,7 +599,8 @@ def snapshot(ledger, entries, view, now, payables):
         "أرصدة الزبائن المتبقية بالشيكل:\n" + table(balances),
         f"إجمالي ديون الزبائن: {sum(balance for _, balance in balances)}\n"
         f"إجمالي المقبوضات المسجّلة: {sum(entry.amount for entry in view['receipts'])}\n"
-        f"البيع السريع بالشيكل (غير محسوب في المقبوضات أعلاه): اليوم {sales_total(view, f'{now:%Y-%m-%d}')}، هذا الشهر {sales_total(view, f'{now:%Y-%m}')}",
+        f"البيع السريع بالشيكل (غير محسوب في المقبوضات أعلاه): اليوم {sales_total(view, f'{now:%Y-%m-%d}')}، هذا الشهر {sales_total(view, f'{now:%Y-%m}')}\n"
+        f"الموجود الآن في الصندوق الصغير بالشيكل: {view['cash']}",
         f"{heading} — التاريخ | النوع | الاسم | المبلغ | التفاصيل | التسليم:\n" + table(
             (entry.day, KIND_NAMES.get(entry.kind, entry.kind), entry.name, entry.amount,
              entry.detail, entry.due) for entry in moves[-RECENT_ENTRIES:]),

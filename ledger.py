@@ -29,8 +29,12 @@ OPERATIONS = {
     "تصليح": "repair",
     "بدون سعر": "free",
     "بيع سريع": "sale",
+    "مصروف": "cash_out",
+    "الي الصندوق الرئيسي": "cash_main",
 }
 QUICK = "زبون سريع"  # the name on a quick sale when none is given
+CASH = "الصندوق الصغير"  # the cash in the shop: quick sales paid in cash, less office expenses
+TO_MAIN = "إلى الصندوق الرئيسي"
 SHOP = "المطبعة"  # the name on orders for the shop's own work
 REPAIR = "تصليح: "  # how the work of a repair starts
 DELIVERED, CANCELLED = "تم التسليم", "ملغي"
@@ -177,8 +181,25 @@ def sale_entry(key, day, work, amount, method, name, source):
 
 
 def void_entry(key, day, sale, source):
-    """Takes back a quick sale recorded by mistake; both rows stay in the ledger."""
-    return Entry(key, day, "sale_void", sale.name, sale.amount, f"{sale.key} | {sale.detail}", "", source)
+    """Takes back a quick sale or an expense recorded by mistake; both rows stay in the ledger."""
+    return Entry(key, day, "sale_void" if sale.kind == "sale" else "cash_void", sale.name, sale.amount, f"{sale.key} | {sale.detail}", "", source)
+
+
+def expense_entry(key, day, reason, amount, source, view, to_main=False):
+    """Money taken from the petty cash for the office, or handed over to the main cash."""
+    reason = TO_MAIN if to_main else reason
+    reason = " ".join(reason.replace("|", "/").split())
+    if not 2 <= len(reason) <= 300:
+        raise ValueError("اكتب لماذا صُرف المبلغ باختصار.")
+    if amount > view["cash"]:
+        raise ValueError(f"المسجّل في الصندوق {view['cash']:,} ₪ فقط. إذا كان الموجود فعلًا أكثر، يصحّح أحد المسؤولين المبلغ أولًا في صفحة المبيعات.")
+    return Entry(key, day, "cash_main" if to_main else "cash_out", CASH, amount, reason, "", source)
+
+
+def on_holiday(view, phone, today):
+    """(name, last day, the phone that gets the messages instead or "") while this person gets none, else None."""
+    entry = view["quiet"].get(phone)
+    return (entry.name, entry.due, entry.detail.partition(" | ")[2]) if entry and entry.day <= today <= entry.due else None
 
 
 def sales_total(view, start):
@@ -206,6 +227,14 @@ def parse_command(text, normalize):
         name = next((part for part in parts[3:] if part and part != method), "")
         sale = sale_entry("", "", parts[1], parse_amount(parts[2]), method, name, "")
         return kind, sale.name, sale.amount, sale.detail, "", False, 0
+    if kind == "cash_out":
+        if len(parts) != 3 or not 2 <= len(parts[1]) <= 300:
+            raise ValueError("اكتب: مصروف | لماذا | المبلغ")
+        return kind, CASH, parse_amount(parts[2]), parts[1], "", False, 0
+    if kind == "cash_main":
+        if len(parts) != 2:
+            raise ValueError("اكتب: إلى الصندوق الرئيسي | المبلغ")
+        return kind, CASH, parse_amount(parts[1]), TO_MAIN, "", False, 0
     if len(parts) < 2 or not 2 <= len(parts[1]) <= 120:
         raise ValueError("اكتب الاسم بعد علامة |.")
     name = parts[1]
@@ -256,6 +285,10 @@ def project(entries, normalize):
     updates = {}  # order key -> day of the last change
     tasks = {}  # number -> open task
     sales = {}  # key -> quick sale that was not taken back
+    expenses = {}  # key -> petty cash expense that was not taken back
+    returned = {}  # key -> amount handed over from the petty cash to the main cash
+    quiet = {}  # phone -> who is on holiday: the last day, and the phone that gets the messages instead
+    counted, moved = 0, {}  # the petty cash when it was last counted, and what went in or out since
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
 
     def settle(name_key, balance):
@@ -332,8 +365,20 @@ def project(entries, normalize):
             tasks.pop(task_parts(entry)[0], None)
         if entry.kind == "sale":
             sales[entry.key] = entry
-        if entry.kind == "sale_void":
-            sales.pop(entry.detail.partition(" | ")[0], None)
+            if entry.detail.endswith(" | كاش"):
+                moved[entry.key] = entry.amount
+        if entry.kind == "cash_out":
+            expenses[entry.key], moved[entry.key] = entry, -entry.amount
+        if entry.kind == "cash_main":
+            returned[entry.key], moved[entry.key] = entry, -entry.amount
+        if entry.kind == "quiet":
+            quiet[entry.detail.partition(" | ")[0]] = entry
+        if entry.kind in {"sale_void", "cash_void"}:
+            # Something from before the last count is already in the counted amount.
+            for held in (sales, expenses, returned, moved):
+                held.pop(entry.detail.partition(" | ")[0], None)
+        if entry.kind == "cash_count":
+            counted, moved = entry.amount, {}
         if entry.kind == "promise":
             promises[key] = entry
             updates.update({job.key: entry.day for job in jobs if normalize(job.name) == key})
@@ -363,7 +408,8 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()))
+                phones=phones, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()),
+                expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, cash=counted + sum(moved.values()))
 
 
 def is_open(job, view):
@@ -439,6 +485,16 @@ def describe(entry, result):
         return f"بيع سريع — {work}: {amount:,} ₪ {method}" + ("." if entry.name == QUICK else f" — {entry.name}.")
     if entry.kind == "sale_void":
         return f"أُلغي بيع سريع سُجّل بالخطأ — {entry.detail.split(' | ')[1]}: {amount:,} ₪."
+    if entry.kind == "cash_out":
+        return f"صُرف من {CASH} — {entry.detail}: {amount:,} ₪."
+    if entry.kind == "cash_main":
+        return f"نُقل من {CASH} إلى الصندوق الرئيسي: {amount:,} ₪."
+    if entry.kind == "quiet":
+        return f"{entry.name} في إجازة حتى نهاية {entry.due}. لا تُرسل إليه رسائل." if entry.due >= entry.day else f"انتهت إجازة {entry.name}، وعادت الرسائل إليه."
+    if entry.kind == "cash_void":
+        return f"أُلغي من حساب الصندوق سطر سُجّل بالخطأ — {entry.detail.partition(' | ')[2]}: {amount:,} ₪."
+    if entry.kind == "cash_count":
+        return f"صُحّح المبلغ في {CASH}: {amount:,} ₪."
     if entry.kind == "task_moved":
         return f"شغل {task_parts(entry)[0]} صار بطاقة طلب: {task_parts(entry)[1]}"
     if entry.kind in {"task", "task_done"}:

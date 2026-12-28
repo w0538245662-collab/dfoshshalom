@@ -18,14 +18,14 @@ from zoneinfo import ZoneInfo
 
 import board
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (CANCELLED, DELIVERED, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
-                    order_label, order_number, parse_amount, parse_command, parse_new_customer, parse_phone, project, sale_entry, sales_total, void_entry)
+from ledger import (CASH, CANCELLED, DELIVERED, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
+                    order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, sale_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
                     WORK_REQUESTS, task_reply, work_lines)
-from report import (EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, SALES_REQUESTS, daily_report, evening_report,
-                    orders_page, sales_text)
+from report import (CASH_REQUESTS, EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, SALES_REQUESTS, daily_report, evening_report,
+                    cash_text, orders_page, sales_text)
 
 API_BASE = "https://messengeragent.dev/api/v1"
 send_blocked_until = 0.0
@@ -76,7 +76,7 @@ LEDGER_HELP = (
     "طلب 5 دفع 200 كاش\nالزبون دفع 200 تحويل\nطلب 5 مدفوع\nطلب 5 موعد 30/12/2026\nطلب 5 تسليم 30/12/2026\nطلب 5 متابعة سعيد\nطلب 5 مغلق\nطلب 5\nسند تسليم 5\nملخص الشغل\n\n"
     "موعد دفع | الاسم | 30/12/2026 | سبب التأخير\nخطة التحصيل\nالتقرير اليومي\nملخص اليوم\nقائمة الشغل\nشغل: تصليح أو أي شغل بلا طلب، وكل واحد في سطر\nخلص شغل 3\nصفحة الطلبات\nالموقع\n\n"
     "زبون جديد | الاسم\nدين جديد | الاسم | المبلغ\n"
-    "بيع سريع | ماذا بِيع | المبلغ | كاش\nمبيعات اليوم\n"
+    "بيع سريع | ماذا بِيع | المبلغ | كاش\nمبيعات اليوم\nمصروف | لماذا | المبلغ\nإلى الصندوق الرئيسي | المبلغ\nالصندوق\n"
     "مقبوض | الاسم | المبلغ\nشيك مستلم | الاسم | المبلغ\n"
     "تسجيل سعر | البند | المبلغ\nمنتج جديد | الاسم | الوحدة | السعر"
 )
@@ -343,6 +343,8 @@ def ledger_reply(message, event_key, sender):
     view = project(ledger_entries, normalize_name)
     if query in REPORT_REQUESTS:
         return report_text(ledger, view), None
+    if query in CASH_REQUESTS:
+        return cash_text(view, datetime.now(ZoneInfo("Asia/Jerusalem")).date()), None
     if query in SALES_REQUESTS:
         return sales_text(view, datetime.now(ZoneInfo("Asia/Jerusalem")).date()), None
     if query in EVENING_REQUESTS:
@@ -384,7 +386,12 @@ def ledger_reply(message, event_key, sender):
             if existing:
                 name = existing[0]
             day = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
-            if kind == "order":
+            if kind in {"cash_out", "cash_main"}:
+                try:
+                    ledger.append(expense_entry(event_key, day, detail, amount, sender, view, kind == "cash_main"))
+                except ValueError as error:
+                    return str(error), None
+            elif kind == "order":
                 ledger.append(*order_entries(event_key, day, name, amount, detail, deposit, due, sender, view,
                                              *phone))
             else:
@@ -396,6 +403,8 @@ def ledger_reply(message, event_key, sender):
         if event_key + "+deposit" in view["results"]:
             paid = next(entry for entry in ledger_entries if entry.key == event_key + "+deposit")
             reply += "\nالعربون: " + describe(paid, view["results"][paid.key])
+        if saved.kind in {"cash_out", "cash_main"}:
+            reply += f" الباقي في الصندوق: {view['cash']:,} ₪."
         return reply, None
 
     status_reply = job_status_reply(text, query, parts, view, ledger, event_key, sender)
@@ -583,6 +592,14 @@ def send_notices(event_key, api_key, account_id, ask=True):
         "opening", "debt", "receipt", "historical_receipt", "check", "job", "order"}}
     for entry, phone, text, who in notices(saved, view, designers, normalize_name, known,
                                           former_customers(entries, normalize_name)):
+        away = on_holiday(view, phone, today)
+        if away:
+            name, until, phone = away
+            if not phone or phone == entry.source or on_holiday(view, phone, today):
+                lines.append(f"لم تُرسل رسالة إلى {name}: في إجازة حتى {board.day_text(until)}. تابعوا الأمر بدلًا منه.")
+                continue
+            who = f"{person_name(phone, staff_phones(view, designers, normalize_name))} بدلًا من {name}، لأنه في إجازة"
+            text = f"{name} في إجازة حتى {board.day_text(until)}. هذه الرسالة تصل إليك بدلًا منه:\n\n{text}"
         if not phone:
             name = who.split(" ", 1)[1]
             lines.append(f"لم تُرسل رسالة إلى {who}: رقمه غير مسجّل. اكتب: رقم | {name} | 05...")
@@ -701,16 +718,17 @@ def site_order_change(site, job, form, event_key, phone):
                                 f"طلب رقم {number}: {' '.join(form['note'].split())[:500]}", "", phone))
         return "حُفظت التفاصيل."
     if form.get("extend"):
-        if form["extend"] not in board.EXTEND or site.crew or site.view["statuses"][job.key] != "تصميم":
-            raise ValueError("التمديد لطلب ما زال في التصميم فقط.")
+        stage = site.view["statuses"][job.key]
+        if form["extend"] not in board.EXTEND or stage in {DELIVERED, CANCELLED}:
+            raise ValueError("التمديد لطلب ما زال قيد العمل فقط.")
         if event_key not in site.view["results"]:
             due = (date.fromisoformat(max(site.today, job.due)) + timedelta(days=int(form["extend"]))).isoformat()
             why = " ".join(form.get("why", "").split())[:300]
             ledger.append(Entry(event_key, site.today, "reschedule", job.name, 0, job.detail, due, phone),
                           Entry(event_key + "+why", site.today, "note", job.name, 0,
-                                f"طلب رقم {number}: مُدّد التصميم {board.EXTEND[form['extend']]}" + (f"، السبب: {why}" if why else ""), "", phone))
+                                f"طلب رقم {number}: مُدّد {'التصميم' if stage == 'تصميم' else 'الموعد'} {board.EXTEND[form['extend']]}" + (f"، السبب: {why}" if why else ""), "", phone))
         due = next(entry.due for entry in ledger.read() if entry.key == event_key)
-        return f"مُدّد التصميم. موعد تسليم الطلب {number} الآن: {board.day_text(due)}."
+        return f"تم التمديد. موعد تسليم الطلب {number} الآن: {board.day_text(due)}."
     if form.get("stage") in board.STAGES:
         command = form["stage"]
     elif form.get("cancel") and site.manager:
@@ -807,27 +825,56 @@ def site_task(site, form, event_key, phone):
 
 
 def site_sale(site, form, event_key, phone):
-    """Record a quick sale, or take back one recorded by mistake."""
+    """Record a quick sale, a petty cash expense or a count of the cash, or take back one recorded by mistake."""
     if site.crew:
         raise ValueError("البيع عند المسؤولين والمصمم فقط.")
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
     if event_key not in site.view["results"]:
         if form.get("void"):
-            sale = next((sale for sale in site.view["sales"] if sale.key == form["void"]), None)
+            sale = next((sale for sale in site.view["sales"] + site.view["expenses"] + site.view["returned"] if sale.key == form["void"]), None)
             if sale is None or not site.may_void(sale):
-                raise ValueError("هذا البيع ليس في القائمة الآن.")
+                raise ValueError("هذا السطر ليس في القائمة الآن.")
             entry = void_entry(event_key, site.today, sale, phone)
+        elif ("counted" in form or "main" in form) and not site.manager:
+            raise ValueError("تصحيح الصندوق ونقل المال منه عند المسؤولين فقط.")
+        elif form.get("counted") == "0":
+            entry = Entry(event_key, site.today, "cash_count", CASH, 0, "", "", phone)
         else:
             try:
-                amount = parse_amount(form.get("amount", ""))
+                amount = parse_amount(form.get("counted") or form.get("main") or form.get("spent") or form.get("amount", ""))
             except ValueError:
                 raise ValueError("اكتب المبلغ رقمًا كاملًا بالشيكل، بدون أغورات.") from None
-            entry = sale_entry(event_key, site.today, form.get("work", ""), amount, form.get("method", ""), form.get("name", ""), phone)
+            entry = (Entry(event_key, site.today, "cash_count", CASH, amount, "", "", phone) if form.get("counted") else
+                     expense_entry(event_key, site.today, "", amount, phone, site.view, True) if form.get("main") else
+                     expense_entry(event_key, site.today, form.get("why", ""), amount, phone, site.view) if form.get("spent") else
+                     sale_entry(event_key, site.today, form.get("work", ""), amount, form.get("method", ""), form.get("name", ""), phone))
         ledger.append(entry)
     entries = ledger.read()
     view = project(entries, normalize_name)
     saved = next(entry for entry in entries if entry.key == event_key)
-    return f"{describe(saved, view['results'][event_key])}\nمجموع البيع السريع اليوم: {sales_total(view, site.today):,} ₪."
+    total = f"\nمجموع البيع السريع اليوم: {sales_total(view, site.today):,} ₪." if saved.kind.startswith("sale") else ""
+    return f"{describe(saved, view['results'][event_key])}{total}\nفي الصندوق الصغير الآن: {view['cash']:,} ₪."
+
+
+def site_quiet(site, form, event_key, phone):
+    """Stop the automatic messages to someone on holiday until a date, or start them again."""
+    if not site.manager:
+        raise ValueError("تسجيل الإجازة عند المسؤولين فقط.")
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    if event_key not in site.view["results"]:
+        phones = {name: number for number, name in site.staff.items()}
+        who, instead, until = phones.get(form.get("person")), phones.get(form.get("instead"), ""), form.get("until", "")
+        if not who:
+            raise ValueError("اختر من في إجازة.")
+        if form.get("over"):
+            until, instead = (date.fromisoformat(site.today) - timedelta(days=1)).isoformat(), ""
+        elif not re.fullmatch(r"\d{4}-\d\d-\d\d", until) or parse_due(until) < site.today:
+            raise ValueError("اختر آخر يوم في الإجازة.")
+        if instead == who:
+            raise ValueError("اختر شخصًا آخر لاستلام الرسائل.")
+        ledger.append(Entry(event_key, site.today, "quiet", form["person"], 0, f"{who} | {instead}", until, phone))
+    saved = next(entry for entry in ledger.read() if entry.key == event_key)
+    return describe(saved, (saved.name, 0, 0, ""))
 
 
 def site_change(phone, csrf, page, number, form):
@@ -845,6 +892,8 @@ def site_change(phone, csrf, page, number, form):
                 reply, shown = site_chat(site, form, event_key, phone)
             elif page == "task":
                 reply = site_task(site, form, event_key, phone)
+            elif page == "quiet":
+                reply = site_quiet(site, form, event_key, phone)
             elif page == "sales":
                 reply = site_sale(site, form, event_key, phone)
             else:
@@ -916,6 +965,11 @@ def send_daily_report(api_key, account_id):
     for key, phone, title, text in messages:
         if key in sent or key in recent_replies:
             continue
+        away = on_holiday(view, phone, day)
+        if away:
+            if title != "متابعة الطلبات" or not away[2] or on_holiday(view, away[2], day):
+                continue  # not kept for later; from the day after the holiday everything goes out as usual
+            phone, text = away[2], f"{away[0]} في إجازة حتى {board.day_text(away[1])}. هذه طلباته، تصل إليك بدلًا منه:\n\n{text}"
         try:
             # The fixed message id gives a repeated attempt the same idempotency key.
             delivered = send_reply(api_key, account_id, phone[1:] + "@c.us", key, text)
@@ -971,11 +1025,11 @@ def quick_reply(message, event_key, sender):
         close = name_matches(normalize_name(name), [item[0] for item in view["balances"].values()])
         if opening and (known or close or len(name.split()) > 2):
             return None  # A longer "name" may be a sentence.
-        if kind == "customer" and known or kind not in {"price", "phone", "sale"} and close and not known:
+        if kind == "customer" and known or kind not in {"price", "phone", "sale", "cash_out", "cash_main"} and close and not known:
             return None
         if not opening and command[5] and not known:
             return None
-    fixed = (query in REPORT_REQUESTS | EVENING_REQUESTS | PAGE_REQUESTS | SALES_REQUESTS or about_order or command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
+    fixed = (query in REPORT_REQUESTS | EVENING_REQUESTS | PAGE_REQUESTS | SALES_REQUESTS | CASH_REQUESTS or about_order or command or "|" in text or WORKERS_REQUEST.fullmatch(query) or PAY_REQUEST.fullmatch(query)
              or query in PAY_LIST_REQUESTS or query in OPEN_JOBS_REQUESTS
              or JOB_REQUEST.fullmatch(query) or re.match(r"سعر\s", query)
              or BALANCE_QUESTION.fullmatch(query) or query in {"المقبوضات", "الشيكات المستلمة"})
@@ -1258,7 +1312,7 @@ class Handler(BaseHTTPRequestHandler):
         back = form.pop("back", None)
         if page == "task":
             back = back or "1"
-        if not number and page not in {"new", "chat", "task", "sales"}:
+        if not number and page not in {"new", "chat", "task", "sales", "quiet"}:
             self.send_error(404)
             return
         try:

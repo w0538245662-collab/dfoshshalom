@@ -14,7 +14,7 @@ from html import escape
 from urllib.parse import quote
 
 from orders import without_money
-from ledger import CANCELLED, DELIVERED, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, order_work, sales_total, task_parts
+from ledger import CASH, CANCELLED, DELIVERED, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, order_work, sales_total, task_parts
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -294,7 +294,13 @@ class Site:
                 f'<input type="hidden" name="op" value="{secrets.token_hex(8)}">{inner}</form>')
 
     def due(self, job):
-        return "" if self.view["statuses"][job.key] == DELIVERED else self.when(job.due)
+        """The delivery date; an order past its date, or given more time, says that it is still being worked on."""
+        if self.view["statuses"][job.key] in {DELIVERED, CANCELLED}:
+            return ""
+        first = next((entry.due for entry in self.entries if entry.due and (entry.key == job.key or entry.kind == "reschedule"
+                      and entry.detail == job.detail and self.normalize(entry.name) == self.normalize(job.name))), "")
+        return self.when(job.due) + ("" if not job.due or job.due <= first and job.due >= self.today else '<span class="soon">ما زال قيد العمل'
+                                     + (f"، مُدّد وكان موعده {day_text(first)}" if job.due > first else "") + "</span>")
 
     def when(self, due):
         if not due:
@@ -435,7 +441,25 @@ class Site:
             parts.insert(0, f'<p class="empty">{"لا يوجد شغل عندك الآن." if mine else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>')
         title = "الطلبات التي في مسؤوليتي" if mine else "الطلبات الجارية"
         head = f'<h1>{title}: {len(jobs)}</h1>{self.news(own)}<nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
-        return self.page(title, head + "".join(parts), "/site/mine" if self.back == "mine" else "/site")
+        told, holiday = self.holidays() if self.manager else ("", "")
+        return self.page(title, told + head + "".join(parts) + holiday, "/site/mine" if self.back == "mine" else "/site")
+
+    def holidays(self):
+        """Who gets no messages now, and the form for it. Only managers see these."""
+        away = [found for phone in self.staff for found in [on_holiday(self.view, phone, self.today)] if found]
+        told = "".join(
+            f'<div class="flash"><b>{escape(name)} في إجازة حتى نهاية {day_text(until)}.</b> لا تصله رسائل'
+            + (f"، وتصل رسائل الطلبات إلى {escape(self.person(instead))} بدلًا منه." if instead else ".")
+            + self.form("/site/quiet", f'<input type="hidden" name="person" value="{escape(name)}"><button class="plain" name="over" value="1" '
+                        f'data-confirm="إعادة الرسائل إلى {escape(name)} الآن؟">رجع من الإجازة</button>') + "</div>" for name, until, instead in away)
+        names = "".join(f"<option>{escape(name)}</option>" for name in dict.fromkeys(self.staff.values()))
+        form = self.form("/site/quiet", (
+            f'<div class="row"><label>من في إجازة؟<select name="person" required><option value="">اختر</option>{names}</select></label>'
+            '<label>آخر يوم في الإجازة<input type="date" name="until" required></label>'
+            f'<label>من يستلم رسائل الطلبات بدلًا منه؟<select name="instead"><option value="">لا أحد</option>{names}</select></label>'
+            '<button class="plain">أوقف الرسائل إليه</button></div>'))
+        return told, ('<details><summary>إجازة: إيقاف الرسائل عن شخص</summary><div class="box">' + form
+                      + '<p class="empty">تعود الرسائل وحدها في اليوم التالي. إذا كتب هو للمطبعة، يصله الرد كالعادة.</p></div></details>')
 
     def order_page(self, job):
         number, stage = order_number(job), self.view["statuses"][job.key]
@@ -450,7 +474,7 @@ class Site:
         facts = [("الزبون", escape(job.name)),
                  ("الهاتف", f'<a href="tel:0{phone[4:]}" dir="ltr">0{phone[4:]}</a>' if phone else "غير مسجّل"),
                  ("الشغل", escape(self.work(job))), *([("المطلوب منك", self.todo(job))] if self.crew and stage != DELIVERED else []), ("عند", escape(self.who(job)) if opened else "—"),
-                 ("التسليم", self.due(job).replace("التسليم ", "") or day_text(job.due) or "—")]
+                 ("التسليم", self.due(job).replace("التسليم ", "").replace("</span><span", "</span><br><span") or day_text(job.due) or "—")]
         if money:
             facts += [] if free(job) else [("السعر", f"{job.amount:,} ₪"), ("الباقي", f"{due:,} ₪")]
             facts.append(("الدفع", "<br>".join(self.payment(job))))
@@ -468,11 +492,11 @@ class Site:
                 + (f' data-confirm="{self.warning(job)}"' if name == "جاهز" else "") + f">{self.button(job, name)}</button>"
                 for index, name in enumerate(self.following(job)))
             parts.append(f'<div class="box"><h2>المرحلة التالية</h2>{self.form(path, f'<div class="row big">{buttons}</div>')}</div>')
-        if stage == "تصميم" and not self.crew:
-            days = "".join(f'<button class="plain" name="extend" value="{count}" data-confirm="تمديد التصميم {text}؟ يتأجل موعد التسليم أيضًا.">{text}</button>' for count, text in EXTEND.items())
-            parts.append('<div class="box"><h2>تأخر التصميم؟ مدّد الفترة</h2>' + self.form(path, (
+        if opened and stage != DELIVERED:
+            days = "".join(f'<button class="plain" name="extend" value="{count}" data-confirm="تمديد موعد الطلب {text}؟">{text}</button>' for count, text in EXTEND.items())
+            parts.append('<div class="box"><h2>' + ("تأخر التصميم؟ مدّد الفترة" if stage == "تصميم" else "تأخر الشغل؟ مدّد الموعد") + '</h2>' + self.form(path, (
                 f'<label>السبب، إن أردت<input name="why" maxlength="300"></label><div class="row">{days}</div>'))
-                + '<p class="empty">يتأجل موعد التسليم أيضًا: من الموعد المسجّل، أو من اليوم إذا فات الموعد أو لم يُحدَّد. يُحفظ التمديد باسمك. لا تصل رسالة إلى الزبون.</p></div>')
+                + '<p class="empty">يتأجل موعد التسليم: من الموعد المسجّل، أو من اليوم إذا فات الموعد أو لم يُحدَّد. يظهر للجميع أن الطلب ما زال قيد العمل، ويُحفظ التمديد باسمك. لا تصل رسالة إلى الزبون.</p></div>')
         if opened and due and money and stage == "تركيب":
             parts.append('<div class="box"><h2>انتهى التركيب ودفع الزبون؟</h2>' + self.form(path, (
                 f'<div class="row big"><button name="close" value="1" data-confirm="تم التركيب، واستلمت كل الباقي {due:,} ₪. إغلاق الطلب {number}؟">'
@@ -582,14 +606,17 @@ class Site:
 <label>اسم الزبون، إن أردت<input name="name" maxlength="120" value="{values.get("name", "")}"></label>
 <button>سجّل البيع</button>""")
         sold = [sale for sale in self.view["sales"] if sale.day == day]
-        lines = ""
-        for sale in reversed(sold):
-            work, _, method = sale.detail.rpartition(" | ")
-            facts = " — ".join(escape(fact) for fact in (sale.name if sale.name != QUICK else "", method, self.person(sale.source)) if fact)
-            undo = self.form("/site/sales", f'<button class="danger" name="void" value="{escape(sale.key)}" data-confirm='
-                             f'"إلغاء هذا البيع بمبلغ {sale.amount:,} ₪؟ ألغِه فقط إذا سُجّل بالخطأ.">إلغاء</button>') if self.may_void(sale) else ""
-            lines += (f'<div class="sale"><div>{escape(work)}<div class="facts">{facts}</div></div>'
-                      f"{undo}<strong>{sale.amount:,} ₪</strong></div>")
+        spent = [entry for entry in self.view["expenses"] + self.view["returned"] if entry.day == day]
+
+        def line(entry, text, *facts):
+            undo = self.form("/site/sales", f'<button class="danger" name="void" value="{escape(entry.key)}" data-confirm='
+                             f'"إلغاء هذا السطر بمبلغ {entry.amount:,} ₪؟ ألغِه فقط إذا سُجّل بالخطأ.">إلغاء</button>') if self.may_void(entry) else ""
+            facts = " — ".join(escape(fact) for fact in (*facts, self.person(entry.source)) if fact)
+            return (f'<div class="sale"><div>{escape(text)}<div class="facts">{facts}</div></div>'
+                    f"{undo}<strong>{entry.amount:,} ₪</strong></div>")
+
+        lines = "".join(line(sale, sale.detail.rpartition(" | ")[0], sale.name if sale.name != QUICK else "", sale.detail.rpartition(" | ")[2])
+                        for sale in reversed(sold))
         name = "اليوم" if not back else "أمس" if back == 1 else f"يوم {day_text(day)}"
         links = f'<a href="/site/sales?d={back + 1}#day">اليوم السابق</a>' + (
             f' — <a href="/site/sales{f"?d={back - 1}" if back > 1 else ""}#day">اليوم التالي</a>' if back else "")
@@ -612,10 +639,27 @@ class Site:
                  if rows else '<p class="empty">لم يُسجَّل شيء في هذا الشهر.</p>')
         months = f'<a href="/site/sales?d={back + shown.day}#month">الشهر السابق</a>' + (
             "" if this_month else ' — <a href="/site/sales#month">هذا الشهر</a>')
-        body = (f'<h1>المبيعات</h1><nav class="tiles"><a href="#day" style="background:#17694a"><strong>{sales_total(self.view, day):,} ₪</strong>بيع سريع {name}</a>'
+        out = sum(entry.amount for entry in self.view["expenses"] if entry.day.startswith(month))
+        spend = self.form("/site/sales", f"""<div class="row"><label>لماذا؟<input name="why" required minlength="2" maxlength="300" placeholder="مثل: قهوة للمكتب" value="{values.get("why", "")}"></label>
+<label>المبلغ بالشيكل<input name="spent" inputmode="numeric" required value="{values.get("spent", "")}"></label></div><br><button>سجّل المصروف</button>""")
+        count = ("<details><summary>المبلغ الموجود فعلًا مختلف؟ صحّحه</summary>" + self.form("/site/sales", (
+            '<div class="row"><label>عدّ الكاش واكتب كم يوجد الآن<input name="counted" inputmode="numeric" required></label>'
+            '<button class="plain" data-confirm="هل هذا هو المبلغ الموجود فعلًا في الصندوق الآن؟">حفظ</button></div>')) + "</details>") if self.manager else ""
+        main = self.form("/site/sales", (
+            '<div class="row"><label>نقل مبلغ إلى الصندوق الرئيسي<input name="main" inputmode="numeric" required></label>'
+            '<button class="plain" data-confirm="نقل هذا المبلغ من الصندوق الصغير إلى الصندوق الرئيسي؟">نقل</button></div>')) if self.manager else ""
+        back_to_main = sum(entry.amount for entry in self.view["returned"] if entry.day.startswith(month))
+        cash = (f'<div class="box" id="cash"><h2>{CASH}: {self.view["cash"]:,} ₪</h2>'
+                '<p class="empty">يدخله البيع السريع المدفوع كاش فقط، وتُصرف منه حاجات المكتب. التحويل لا يدخله.</p>'
+                f'{spend}<br>{main}<h2>ما خرج من الصندوق {name} <span>({len(spent)})</span></h2>'
+                + ("".join(line(entry, entry.detail) for entry in reversed(spent)) or '<p class="empty">لا يوجد.</p>')
+                + f'<p>صُرف {"هذا الشهر" if this_month else f"في شهر {label}"}: {out:,} ₪<br>نُقل إلى الصندوق الرئيسي: {back_to_main:,} ₪</p>{count}</div>')
+        body = (f'<h1>المبيعات</h1><nav class="tiles"><a href="#cash" style="background:#8a5300"><strong>{self.view["cash"]:,} ₪</strong>{CASH}</a>'
+                f'<a href="#day" style="background:#17694a"><strong>{sales_total(self.view, day):,} ₪</strong>بيع سريع {name}</a>'
                 f'<a href="#month" style="background:#1c4587"><strong>{total:,} ₪</strong>بيع سريع {"هذا الشهر" if this_month else f"شهر {label}"}</a></nav>'
                 f'<div class="box"><h2>زبون سريع: الشغل خلص ودُفع الآن</h2>{form}</div>'
                 f'<div class="box" id="day"><h2>مبيعات {name} <span>({len(sold)})</span></h2>{lines or "<p class=empty>لا يوجد بيع سريع في هذا اليوم.</p>"}<p>{links}</p></div>'
+                f'{cash}'
                 f'<div class="box" id="month"><h2>شهر {label}، بالشيكل</h2>{table}<p>{months}</p></div>'
                 '<p class="empty">البيع السريع لا يفتح طلبًا، ولا يغيّر حساب أي زبون، ولا يرسل رسالة. إذا بقي على الزبون مبلغ، افتح له طلبًا جديدًا.</p>')
         return self.page("المبيعات", body, "/site/sales")
