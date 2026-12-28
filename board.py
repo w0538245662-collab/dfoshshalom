@@ -380,8 +380,9 @@ class Site:
                     for method in ("كاش", "تحويل")) + "</div>"))
             give = "".join(f'<button class="plain" name="person" value="{escape(name)}" data-confirm="تحويل الشغل إلى {escape(name)}؟">{escape(name)}</button>'
                            for name in dict.fromkeys(self.staff.values()) if done or self.normalize(name) != self.normalize(person))
-            undo = "<details><summary>سُجّل بالخطأ؟</summary>" + self.form("/site/sales", (
-                f'<button class="danger" name="void" value="{escape(sale.key)}" data-confirm="إلغاء هذا الشغل بمبلغ {sale.amount:,} ₪؟ ألغِه فقط إذا سُجّل بالخطأ.">إلغاء</button>')) + "</details>" if (
+            undo = "<details><summary>إلغاء الطلبية</summary>" + self.form("/site/sales", (
+                f'<input type="hidden" name="back" value="{back}">'
+                f'<button class="danger" name="void" value="{escape(sale.key)}" data-confirm="إلغاء طلبية {escape(sale.name)} بمبلغ {sale.amount:,} ₪؟ الإلغاء نهائي، ولا يبقى عليه هذا المبلغ.">إلغاء الطلبية، {sale.amount:,} ₪</button>')) + "</details>" if (
                     owed and not self.crew and self.may_void(sale)) else ""
             cards += (f'<div class="card"><b>{escape(sale.name)}</b><p>{escape(without_money(sale.detail) if self.crew else sale.detail)}</p><div class="facts">{"".join(facts)}</div>'
                       f'{finish}{take}{when}<details><summary>تحويل إلى شخص آخر</summary>{self.form("/site/quick", hidden + f"""<div class="row">{give}</div>""")}</details>{undo}</div>')
@@ -414,8 +415,14 @@ class Site:
                 f'{hidden}<div class="row"><label>كم استلمت؟<input name="got" inputmode="numeric" required placeholder="الباقي {balance:,}"></label>'
                 f'<label>طريقة الدفع<select name="method"><option>كاش</option><option>تحويل</option></select></label>{whole}'
                 f'<button data-confirm="استلمت المبلغ المكتوب من {escape(name)}؟">استلمت</button></div>'))
+            drop = "".join(self.form(f"/site/order/{order_number(job)}", (
+                f'<input type="hidden" name="back" value="{self.back}"><button class="danger" name="cancel" value="1" data-confirm="'
+                f'إلغاء طلب {order_number(job)} للزبون {escape(name)}؟ مرحلته الآن: {escape(self.view["statuses"][job.key])}. الإلغاء نهائي، ويُخصم الباقي {self.view["dues"][job.key]:,} ₪ من حسابه.'
+                + (f' ما دفعه، {job.amount - self.view["dues"][job.key]:,} ₪، يبقى مسجّلًا.' if job.amount > self.view["dues"][job.key] else "")
+                + f'">إلغاء طلب {order_number(job)}، الباقي {self.view["dues"][job.key]:,} ₪</button>')) for job in orders)
+            drop = f"<details><summary>إلغاء الطلبية</summary>{drop}</details>" if drop else ""
             rows.append((due, balance, f'<div class="card"><b>{escape(name)}: الباقي {balance:,} ₪</b><div class="facts">{info}</div><ul class="log">{facts}</ul>{take}'
-                         f'<details{"" if due else " open"}><summary>{"تغيير" if due else "تحديد"} موعد الدفع</summary>{self.form("/site/money", hidden + self.date_field(due))}</details></div>'))
+                         f'<details{"" if due else " open"}><summary>{"تغيير" if due else "تحديد"} موعد الدفع</summary>{self.form("/site/money", hidden + self.date_field(due))}</details>{drop}</div>'))
         rows += [(sale.due, sale.amount, self.quick_cards([self.view["quick"][sale.key]], self.back)) for sale in self.view["unpaid"]]
         return rows
 
