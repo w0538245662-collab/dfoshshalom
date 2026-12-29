@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import board
 from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
-                    order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
+                    order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
@@ -33,13 +33,18 @@ send_blocked_until = 0.0
 message_lock = Lock()
 written_page = None  # the day and the ledger rows the open-orders tab was last written from
 recent_replies = OrderedDict()
-REPORT_PHONES = ("+972508885806", "+972538245662")  # the owner and the manager
+REPORT_PHONES = ("+972508885806", "+972542777732")  # the owner, and the management on the shop's own number
 REPORT_HOURS = range(8, 14)
 EVENING_PHONES = REPORT_PHONES + (PRODUCTION_PHONE,)
 EVENING_HOURS = range(18, 22)
 # The free server sleeps after 15 quiet minutes. Awake only these hours: the free plan has 750 hours a month for all services.
 AWAKE_HOURS = range(7, 22)
 AWAKE_SECONDS = 600
+# The shop's number writing to itself. The service never announces these messages, so the chat is read instead.
+OWN_PHONE = "+972542777732"
+OWN_CHAT = OWN_PHONE[1:] + "@c.us"
+OWN_MARK = "🤖 "  # starts every answer in that chat, where both sides are the same number; never remove it
+OWN_SECONDS, OWN_MINUTES, OWN_TRIES = 8, 15, 4
 PAGE_REQUESTS = {"صفحة الطلبات", "رابط الطلبات", "صفحة الطلبات الجارية"}
 SITE_REQUESTS = {"الرابط", "رابط", "اين الرابط", "وين الرابط", "اين الموقع", "وين الموقع", "الموقع", "موقع", "رابط الموقع", "موقع الطلبات", "האתר", "אתר"}
 site_results = OrderedDict()  # what the last site changes said, shown once on the next page
@@ -597,10 +602,10 @@ def send_notices(event_key, api_key, account_id, ask=True):
         if away:
             name, until, phone = away
             if not phone or phone == entry.source or on_holiday(view, phone, today):
-                lines.append(f"لم تُرسل رسالة إلى {name}: في إجازة حتى {board.day_text(until)}. تابعوا الأمر بدلًا منه.")
+                lines.append(f"لم تُرسل رسالة إلى {name}: {away_text(until)}. تابعوا الأمر بدلًا منه.")
                 continue
-            who = f"{person_name(phone, staff_phones(view, designers, normalize_name))} بدلًا من {name}، لأنه في إجازة"
-            text = f"{name} في إجازة حتى {board.day_text(until)}. هذه الرسالة تصل إليك بدلًا منه:\n\n{text}"
+            who = f"{person_name(phone, staff_phones(view, designers, normalize_name))} بدلًا من {name}، لأنه {'متوقف عن العمل' if until >= FOR_GOOD else 'في إجازة'}"
+            text = f"{name} {away_text(until)}. هذه الرسالة تصل إليك بدلًا منه:\n\n{text}"
         if not phone:
             name = who.split(" ", 1)[1]
             lines.append(f"لم تُرسل رسالة إلى {who}: رقمه غير مسجّل. اكتب: رقم | {name} | 05...")
@@ -706,6 +711,11 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
                       lambda source: person_name(source, staff), names, datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat(),
                       csrf, normalize_name, nonce, flash)
     site.me = phone
+    # Workers without a registered number are known by their name.
+    known = [set(normalize_name(name).split()) for name in staff]
+    site.hired = {next((number for name, number in staff.items() if set(normalize_name(name).split()) <= set(normalize_name(worker).split())),
+                       normalize_name(worker)) for worker, _ in workers}  # whose days are counted
+    site.others = {normalize_name(name): name for name, _ in workers if not any(words <= set(normalize_name(name).split()) for words in known)}
     site.crew = is_crew(phone, view, designers, normalize_name)
     return site
 
@@ -941,9 +951,12 @@ def site_quiet(site, form, event_key, phone):
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
     if event_key not in site.view["results"]:
         phones = {name: number for number, name in site.staff.items()}
-        who, instead, until = phones.get(form.get("person")), phones.get(form.get("instead"), ""), form.get("until", "")
+        everyone = {**{name: key for key, name in site.others.items()}, **phones}
+        who, instead, until = everyone.get(form.get("person")), phones.get(form.get("instead"), ""), form.get("until", "")
         if not who:
             raise ValueError("اختر من في إجازة.")
+        if form.get("stop"):
+            until = FOR_GOOD
         if form.get("over"):
             until, instead = (date.fromisoformat(site.today) - timedelta(days=1)).isoformat(), ""
         elif not re.fullmatch(r"\d{4}-\d\d-\d\d", until) or parse_due(until) < site.today:
@@ -951,6 +964,21 @@ def site_quiet(site, form, event_key, phone):
         if instead == who:
             raise ValueError("اختر شخصًا آخر لاستلام الرسائل.")
         ledger.append(Entry(event_key, site.today, "quiet", form["person"], 0, f"{who} | {instead}", until, phone))
+    saved = next(entry for entry in ledger.read() if entry.key == event_key)
+    return describe(saved, (saved.name, 0, 0, ""))
+
+
+def site_attend(site, form, event_key, phone):
+    """A manager confirms that someone worked on a day, with the hours, or that they did not come."""
+    if not site.manager:
+        raise ValueError("تأكيد الحضور عند المسؤولين فقط.")
+    who = {name: key for key, name in site.people()}.get(form.get("person"))
+    if who not in site.hired:
+        raise ValueError("اختر العامل من صفحة العمال.")
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    if event_key not in site.view["results"]:
+        ledger.append(attendance_entry(event_key, site.today, form["person"], who, form.get("worked", ""), form.get("start", ""),
+                                       form.get("end", ""), phone, bool(form.get("absent"))))
     saved = next(entry for entry in ledger.read() if entry.key == event_key)
     return describe(saved, (saved.name, 0, 0, ""))
 
@@ -970,6 +998,8 @@ def site_change(phone, csrf, page, number, form):
                 reply, shown = site_chat(site, form, event_key, phone)
             elif page == "task":
                 reply = site_task(site, form, event_key, phone)
+            elif page == "attend":
+                reply = site_attend(site, form, event_key, phone)
             elif page == "quiet":
                 reply = site_quiet(site, form, event_key, phone)
             elif page == "money":
@@ -1051,7 +1081,7 @@ def send_daily_report(api_key, account_id):
         if away:
             if title != "متابعة الطلبات" or not away[2] or on_holiday(view, away[2], day):
                 continue  # not kept for later; from the day after the holiday everything goes out as usual
-            phone, text = away[2], f"{away[0]} في إجازة حتى {board.day_text(away[1])}. هذه طلباته، تصل إليك بدلًا منه:\n\n{text}"
+            phone, text = away[2], f"{away[0]} {away_text(away[1])}. هذه طلباته، تصل إليك بدلًا منه:\n\n{text}"
         try:
             # The fixed message id gives a repeated attempt the same idempotency key.
             delivered = send_reply(api_key, account_id, phone[1:] + "@c.us", key, text)
@@ -1201,6 +1231,8 @@ def send_reply(api_key, account_id, chat_id, message_id, text):
     global send_blocked_until
     if time.monotonic() < send_blocked_until:
         return False
+    if chat_id == OWN_CHAT:
+        text = OWN_MARK + text
     identity = json.dumps([account_id, chat_id, message_id], separators=(",", ":"))
     key = "print-reply-" + hashlib.sha256(identity.encode()).hexdigest()
     account = quote(account_id, safe="")
@@ -1361,6 +1393,8 @@ class Handler(BaseHTTPRequestHandler):
             html = site.sales_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,4}", query.get("d", "")) else 0, part=query.get("s", ""))
         elif url.path == "/site/money" and site.manager:
             html = site.money_page(query.get("s", ""))
+        elif url.path == "/site/workers" and site.manager:
+            html = site.workers_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,2}", query.get("d", "")) else 0)
         elif url.path == "/site/today" and site.manager:
             html = site.today_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,3}", query.get("d", "")) else 0)
         else:
@@ -1396,7 +1430,7 @@ class Handler(BaseHTTPRequestHandler):
         back = form.pop("back", None)
         if page == "task":
             back = back or "1"
-        if not number and page not in {"new", "chat", "task", "sales", "quiet", "quick", "money"}:
+        if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "quick", "money"}:
             self.send_error(404)
             return
         try:
@@ -1415,7 +1449,7 @@ class Handler(BaseHTTPRequestHandler):
         while len(site_results) > 50:
             site_results.popitem(last=False)
         self.send_response(303)
-        came = re.fullmatch(r"(1|mine|sales|money)(?:-([a-z0-9]{1,6}))?", back or "")
+        came = re.fullmatch(r"(1|mine|sales|money|workers)(?:-([a-z0-9]{1,6}))?", back or "")
         where = ("/site/chat" if page == "chat" else {"1": "/site"}.get(came[1], f"/site/{came[1]}") + (f"?s={came[2]}" if came[2] else "") if came else
                  "/site" if back else f"/site/{page}" if page in {"sales", "money"} else f"/site/order/{order}" if order else "/site")
         self.send_header("Location", f"{where}{'&' if '?' in where else '?'}m={shown}" + ("#end" if page == "chat" else ""))
@@ -1587,6 +1621,74 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+class OwnMessage:
+    """Stands in for the webhook request, so Handler.answer serves the shop's own chat too."""
+
+    def __init__(self):
+        self.status = None
+
+    def send_response(self, status):
+        self.status = status
+
+    send_error = send_response
+
+    def end_headers(self):
+        pass
+
+    def log_error(self, text, *values):
+        print(text % values, flush=True)
+
+
+def read_own_chat(api_key, account_id):
+    """The newest messages of the shop's chat with itself, newest first."""
+    request = Request(f"{API_BASE}/accounts/{quote(account_id, safe='')}/conversations/{quote(OWN_CHAT, safe='')}/messages?limit=20",
+                      headers={"Authorization": f"Bearer {api_key}"})
+    with build_opener(NoRedirect).open(request, timeout=8) as response:
+        return json.loads(response.read(1048576)).get("messages", [])
+
+
+def answer_own_chat(messages, seen, api_key, account_id):
+    """Answer what the shop's number wrote to itself. seen: message id -> tries so far, kept between the readings."""
+    oldest = datetime.now(ZoneInfo("UTC")) - timedelta(minutes=OWN_MINUTES)
+    waiting = []
+    for place, message in enumerate(messages):
+        text = message.get("text")
+        if isinstance(text, str) and text.startswith(OWN_MARK.strip()):
+            if not seen:  # just started: what is before the last answer was answered already
+                seen.update((old["id"], OWN_TRIES) for old in messages[place:] if isinstance(old.get("id"), str))
+                break
+            continue
+        if (message.get("fromMe") is True and message.get("type") == "text" and isinstance(text, str) and text.strip()
+                and isinstance(message.get("id"), str) and seen.get(message["id"], 0) < OWN_TRIES
+                and datetime.fromisoformat(message["at"].replace("Z", "+00:00")) >= oldest):
+            waiting.append(message)
+    seen.setdefault("", 0)
+    for message in reversed(waiting):
+        event_key = hashlib.sha256(json.dumps([account_id, OWN_CHAT, message["id"]]).encode()).hexdigest()
+        request = OwnMessage()
+        with message_lock:
+            Handler.answer(request, {**message, "conversationId": OWN_CHAT}, event_key, OWN_PHONE, api_key, account_id)
+            refresh_orders_page()
+        # Nobody delivers these again, so a failed answer is tried again at the next readings.
+        seen[message["id"]] = OWN_TRIES if request.status in {200, 204} else seen.get(message["id"], 0) + 1
+
+
+def watch_own_chat(api_key, account_id):
+    seen, pause, told = {}, OWN_SECONDS, None
+    while True:
+        time.sleep(pause)
+        if datetime.now(ZoneInfo("Asia/Jerusalem")).hour not in AWAKE_HOURS:
+            continue
+        try:
+            answer_own_chat(read_own_chat(api_key, account_id), seen, api_key, account_id)
+            pause, problem = OWN_SECONDS, "on"
+        except Exception as error:  # this thread must go on
+            pause, problem = 120, f"failed ({getattr(error, 'code', type(error).__name__)})"
+        if problem != told:
+            print(f"Own chat {problem}", flush=True)
+            told = problem
+
+
 def stay_awake(url):
     """Visit our own address during working hours, so the site opens at once. True if it was visited."""
     if datetime.now(ZoneInfo("Asia/Jerusalem")).hour not in AWAKE_HOURS:
@@ -1617,4 +1719,7 @@ if __name__ == "__main__":
     print(f"Claude conversation {'on' if os.environ.get('ANTHROPIC_API_KEY') else 'off'}", flush=True)
     if os.environ.get("RENDER_EXTERNAL_URL"):
         Thread(target=keep_awake, args=(os.environ["RENDER_EXTERNAL_URL"],), daemon=True).start()
+        if os.environ.get("MESSENGER_AGENT_API_KEY") and os.environ.get("PRINT_WHATSAPP_ACCOUNT_ID"):
+            Thread(target=watch_own_chat, args=(os.environ["MESSENGER_AGENT_API_KEY"], os.environ["PRINT_WHATSAPP_ACCOUNT_ID"]),
+                   daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), Handler).serve_forever()

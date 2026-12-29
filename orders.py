@@ -7,7 +7,7 @@ from ledger import (CANCELLED, DELIVERED, JOB_STATUSES, ORDER_RECEIPT, REPAIR, S
                     order_number, order_work, parse_amount, parse_due, project, stage_text, task_parts, why_frozen, WHY_FROZEN)
 
 # The people who run the shop; anyone else is a customer or a worker.
-ALLOWED_SENDERS = {"+972508885806", "+972538245662", "+972509968991"}
+ALLOWED_SENDERS = {"+972508885806", "+972542777732", "+972509968991"}
 PRODUCTION_PHONE = "+972509968991"  # runs the workers
 STATUS_WORDS = {status: status for status in JOB_STATUSES} | {
     "قيد العمل": "تنفيذ", "للتصميم": "تصميم", "التصميم": "تصميم", "للتنفيذ": "تنفيذ", "التنفيذ": "تنفيذ",

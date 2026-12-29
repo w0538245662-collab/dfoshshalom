@@ -14,7 +14,7 @@ from html import escape
 from urllib.parse import quote
 
 from orders import without_money
-from ledger import CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
+from ledger import CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, attended_hours, away_text, FOR_GOOD, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -249,6 +249,8 @@ class Site:
         self.former = former_customers(entries, normalize)
         self.me = ""  # the phone of the person signed in
         self.back = "1"  # where a button on a card returns to: all orders, or "mine"
+        self.hired = set()  # phones, or names without one, of the workers whose days are counted
+        self.others = {}  # name of a worker without a registered number, by its normalized form
         self.sent_from = ""  # the same for the forms of a page that shows one part of the sales
         self.crew = False  # a worker who makes and installs signs: only the orders handed to them, no new ones and no money
 
@@ -284,7 +286,7 @@ class Site:
 
     def page(self, title, body, current=""):
         links = [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي"), ("/site/money", "بانتظار الدفع")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد"), ("/site/sales", "المبيعات")]) + [
-                 ("/site/chat", "محادثة")] + ([("/site/today", "ماذا أُنجز")] if self.manager else [])
+                 ("/site/chat", "محادثة")] + ([("/site/workers", "العمال"), ("/site/today", "ماذا أُنجز")] if self.manager else [])
         nav = "".join(f'<a href="{path}"{" aria-current=page" if path == current else ""}>{name}</a>' for path, name in links)
         me = escape(self.staff.get(self.me, ""))
         change = ' — <a href="/site/who">لست أنت؟ غيّر الاسم</a>' if self.manager else ""
@@ -593,25 +595,76 @@ class Site:
             parts.insert(0, ("", f'<p class="empty">{"لا يوجد شغل عندك الآن." if mine else "لا توجد طلبات مفتوحة. افتح طلبًا جديدًا ليظهر هنا."}</p>'))
         title = "الطلبات التي في مسؤوليتي" if mine else "الطلبات الجارية"
         head = f'<h1>{title}: {len(jobs)}</h1>{self.news(own)}<nav class="tiles" aria-label="المراحل">{"".join(tiles)}</nav>'
-        told, holiday = self.holidays() if self.manager else ("", "")
-        return self.page(title, told + head + "".join(html for _, html in parts) + holiday, base)
+        told = "".join(self.away_box(name, *found) for key, name in self.people() for found in [on_holiday(self.view, key, self.today)] if found) if self.manager else ""
+        return self.page(title, told + head + "".join(html for _, html in parts), base)
 
-    def holidays(self):
-        """Who gets no messages now, and the form for it. Only managers see these."""
-        away = [found for phone in self.staff for found in [on_holiday(self.view, phone, self.today)] if found]
-        told = "".join(
-            f'<div class="flash"><b>{escape(name)} في إجازة حتى نهاية {day_text(until)}.</b> لا تصله رسائل'
-            + (f"، وتصل رسائل الطلبات إلى {escape(self.person(instead))} بدلًا منه." if instead else ".")
-            + self.form("/site/quiet", f'<input type="hidden" name="person" value="{escape(name)}"><button class="plain" name="over" value="1" '
-                        f'data-confirm="إعادة الرسائل إلى {escape(name)} الآن؟">رجع من الإجازة</button>') + "</div>" for name, until, instead in away)
-        names = "".join(f"<option>{escape(name)}</option>" for name in dict.fromkeys(self.staff.values()))
-        form = self.form("/site/quiet", (
-            f'<div class="row"><label>من في إجازة؟<select name="person" required><option value="">اختر</option>{names}</select></label>'
-            '<label>آخر يوم في الإجازة<input type="date" name="until" required></label>'
-            f'<label>من يستلم رسائل الطلبات بدلًا منه؟<select name="instead"><option value="">لا أحد</option>{names}</select></label>'
-            '<button class="plain">أوقف الرسائل إليه</button></div>'))
-        return told, ('<details><summary>إجازة: إيقاف الرسائل عن شخص</summary><div class="box">' + form
-                      + '<p class="empty">تعود الرسائل وحدها في اليوم التالي. إذا كتب هو للمطبعة، يصله الرد كالعادة.</p></div></details>')
+    def people(self):
+        """(phone, name) of everyone here; a worker without a registered number is known by the name."""
+        return [*self.staff.items(), *self.others.items()]
+
+    def away_box(self, name, _, until, instead, back="1"):
+        """Who is not working now, and the button that brings them back."""
+        return (f'<div class="flash"><b>{escape(name)} {away_text(until)}.</b> لا تصله رسائل'
+                + (f"، وتصل رسائل الطلبات إلى {escape(self.person(instead))} بدلًا منه." if instead else ".")
+                + self.form("/site/quiet", f'<input type="hidden" name="back" value="{back}"><input type="hidden" name="person" value="{escape(name)}">'
+                            f'<button class="plain" name="over" value="1" data-confirm="إرجاع {escape(name)} إلى العمل الآن؟">'
+                            f'{"رجوع إلى العمل" if until >= FOR_GOOD else "رجع من الإجازة"}</button>') + "</div>")
+
+    def attendance(self, key, name, month):
+        """Confirm someone's day, and their days and hours in one month ("2026-12")."""
+        days = sorted(((day, entry) for (who, day), entry in self.view["attendance"].items() if who == key), reverse=True)
+        now = self.view["attendance"].get((key, self.today))
+        start, end, _ = attended_hours(now) if now else (attended_hours(days[0][1])[0] if days else "", "", 0)
+        shown = [(day, *attended_hours(entry), self.person(entry.source)) for day, entry in days if day.startswith(month)]
+        total = sum(minutes for *_, minutes, _ in shown)
+        told = (f"حضر اليوم من {start}" + (f" إلى {end}" if end else "، ولم تُسجَّل ساعة الانتهاء بعد") if now else "لم يُؤكَّد حضوره اليوم")
+        return (f'<p><b>{told}.</b></p>' + self.form("/site/attend", (
+                    f'<input type="hidden" name="back" value="workers"><input type="hidden" name="person" value="{escape(name)}">'
+                    f'<div class="row"><label>اليوم<input type="date" name="worked" value="{self.today}" max="{self.today}" required></label>'
+                    f'<label>ساعة الدخول<input type="time" name="start" value="{start}"></label>'
+                    f'<label>ساعة الانتهاء<input type="time" name="end" value="{end}"></label>'
+                    '<button>تأكيد الحضور</button>'
+                    f'<button class="plain" name="absent" value="1" data-confirm="{escape(name)} لم يحضر في اليوم المختار؟">لم يحضر</button></div>'))
+                + f'<p><b>أيام العمل في {month[5:]}/{month[:4]}: {len(shown)}</b> — الساعات: {total // 60}:{total % 60:02}</p>'
+                + ("<details><summary>التواريخ والساعات</summary><ul class=\"log\">" + "".join(
+                    f"<li>{day_text(day)} — من {begin} " + (f"إلى {finish} — {minutes // 60}:{minutes % 60:02} ساعة" if finish else "— ساعة الانتهاء غير مسجّلة")
+                    + (f" — أكّده {escape(by)}" if by else "") + "</li>" for day, begin, finish, minutes, by in shown) + "</ul></details>" if shown else ""))
+
+    def workers_page(self, back=0):
+        """Everyone who works here. Only managers see this page."""
+        since, body = (date.fromisoformat(self.today) - timedelta(days=6)).isoformat(), "<h1>العمال</h1>"
+        people = sorted(self.people(), key=lambda person: person[0] not in self.hired)
+        months = int(self.today[:4]) * 12 + int(self.today[5:7]) - 1 - back
+        month = f"{months // 12}-{months % 12 + 1:02}"
+        body += (f'<p>أيام العمل معروضة لشهر {month[5:]}/{month[:4]}. <a href="/site/workers?d={back + 1}">الشهر السابق</a>'
+                 + (f' — <a href="/site/workers{f"?d={back - 1}" if back > 1 else ""}">الشهر التالي</a>' if back else "") + "</p>")
+        for key, name in people:
+            away = on_holiday(self.view, key, self.today)
+            jobs = [job for job in self.view["jobs"] if is_open(job, self.view) and order_number(job) and self.normalize(self.who(job)) == self.normalize(name)]
+            did, seen = [], set()
+            for entry in reversed(self.entries):
+                if entry.source == key and entry.day >= since and entry.kind not in {"phone", "quiet"} and entry.key not in seen:
+                    seen.add(entry.key)
+                    did.append(f"{day_text(entry.day)} — {describe(entry, self.view['results'][entry.key])}")
+            others = "".join(f"<option>{escape(other)}</option>" for phone, other in self.staff.items() if phone != key)
+            person = f'<input type="hidden" name="back" value="workers"><input type="hidden" name="person" value="{escape(name)}">'
+            instead = f'<label>من يستلم رسائل الطلبات بدلًا منه؟<select name="instead"><option value="">لا أحد</option>{others}</select></label>'
+            body += (f'<div class="box"><h2>{escape(name)} <span>— {away_text(away[1]) if away else "في العمل"}</span></h2>'
+                     + ("" if key in self.staff else '<p class="empty">رقمه غير مسجّل، فلا تصله رسائل.</p>')
+                     + (self.away_box(name, *away, back="workers") if away else "")
+                     + (self.attendance(key, name, month) if key in self.hired else "")
+                     + (f"<p>عنده الآن ({len(jobs)}):</p><ul class=\"log\">" + "".join(
+                         f'<li><a href="/site/order/{order_number(job)}">طلب {order_number(job)}</a> — {escape(job.name)} — {escape(stage_text(job, self.view))}</li>' for job in jobs) + "</ul>"
+                        if jobs else '<p class="empty">لا يوجد عنده طلب مفتوح الآن.</p>')
+                     + (f'<details><summary>ماذا أنجز في آخر 7 أيام ({len(did)})</summary><ul class="log">'
+                        + "".join(f"<li>{escape(line)}</li>" for line in did[:30]) + "</ul></details>" if did else '<p class="empty">لم يسجّل شيئًا في آخر 7 أيام.</p>')
+                     + ("" if away else "<details><summary>إجازة أو توقيف عن العمل</summary>"
+                        + self.form("/site/quiet", person + '<div class="row"><label>آخر يوم في الإجازة<input type="date" name="until" required></label>'
+                                    + instead + '<button class="plain">إدخاله في إجازة</button></div>')
+                        + self.form("/site/quiet", person + '<div class="row">' + instead + '<button class="danger" name="stop" value="1" '
+                                    f'data-confirm="توقيف {escape(name)} عن العمل حتى ترجعه أنت؟ لا تصله رسائل، وتبقى طلباته عنده حتى تحوّلها.">توقيفه عن العمل</button></div>')
+                        + "</details>") + "</div>")
+        return self.page("العمال", body + '<p class="empty">الإجازة تنتهي وحدها بعد آخر يوم. التوقيف يبقى حتى ترجعه أنت. الطلبات تبقى عند صاحبها حتى تحوّلها.</p>', "/site/workers")
 
     def order_page(self, job):
         number, stage = order_number(job), self.view["statuses"][job.key]

@@ -221,6 +221,37 @@ def expense_entry(key, day, reason, amount, source, view, to_main=False):
     return Entry(key, day, "cash_main" if to_main else "cash_out", CASH, amount, reason, "", source)
 
 
+FOR_GOOD = "2099-12-31"  # as a last day: stopped until someone brings them back
+
+
+ABSENT = "لم يحضر"
+
+
+def attendance_entry(key, day, name, who, worked, start, end, source, absent=False):
+    """One worker's day. The end may be missing while they are still at work."""
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d", worked) or parse_due(worked) > day:
+        raise ValueError("اختر يومًا حتى اليوم، وليس يومًا قادمًا.")
+    if absent:
+        return Entry(key, day, "attended", name, 0, f"{who} | {ABSENT}", worked, source)
+    clock = r"([01]\d|2[0-3]):[0-5]\d"
+    if not re.fullmatch(clock, start) or end and not re.fullmatch(clock, end):
+        raise ValueError("اكتب ساعة الدخول، مثل 08:00.")
+    if end and end <= start:
+        raise ValueError("ساعة الانتهاء يجب أن تكون بعد ساعة الدخول.")
+    return Entry(key, day, "attended", name, 0, f"{who} | {start} | {end}".rstrip(" |") if not end else f"{who} | {start} | {end}", worked, source)
+
+
+def attended_hours(entry):
+    """(start, end or "", minutes worked)"""
+    start, _, end = entry.detail.split(" | ", 1)[1].partition(" | ")
+    minutes = [int(clock[:2]) * 60 + int(clock[3:]) for clock in (start, end) if clock]
+    return start, end, minutes[1] - minutes[0] if end else 0
+
+
+def away_text(until):
+    return "متوقف عن العمل حتى إشعار آخر" if until >= FOR_GOOD else f"في إجازة حتى نهاية {until[8:]}/{until[5:7]}/{until[:4]}"
+
+
 def on_holiday(view, phone, today):
     """(name, last day, the phone that gets the messages instead or "") while this person gets none, else None."""
     entry = view["quiet"].get(phone)
@@ -316,6 +347,7 @@ def project(entries, normalize):
     unpaid, settled = {}, {}  # quick sales waiting for their money; key of the payment -> the sale it paid
     expenses = {}  # key -> petty cash expense that was not taken back
     returned = {}  # key -> amount handed over from the petty cash to the main cash
+    attendance = {}  # (phone or name, day worked) -> entry
     quiet = {}  # phone -> who is on holiday: the last day, and the phone that gets the messages instead
     counted, moved = 0, {}  # the petty cash when it was last counted, and what went in or out since
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
@@ -425,6 +457,11 @@ def project(entries, normalize):
             expenses[entry.key], moved[entry.key] = entry, -entry.amount
         if entry.kind == "cash_main":
             returned[entry.key], moved[entry.key] = entry, -entry.amount
+        if entry.kind == "attended":
+            who, _, hours = entry.detail.partition(" | ")
+            attendance.pop((who, entry.due), None)
+            if hours != ABSENT:
+                attendance[who, entry.due] = entry
         if entry.kind == "quiet":
             quiet[entry.detail.partition(" | ")[0]] = entry
         if entry.kind in {"sale_void", "cash_void"}:
@@ -468,7 +505,7 @@ def project(entries, normalize):
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
                 phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
-                expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, cash=counted + sum(moved.values()))
+                expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, attendance=attendance, cash=counted + sum(moved.values()))
 
 
 def is_open(job, view):
@@ -574,8 +611,14 @@ def describe(entry, result):
         return f"صُرف من {CASH} — {entry.detail}: {amount:,} ₪."
     if entry.kind == "cash_main":
         return f"نُقل من {CASH} إلى الصندوق الرئيسي: {amount:,} ₪."
+    if entry.kind == "attended":
+        worked = f"{entry.due[8:]}/{entry.due[5:7]}/{entry.due[:4]}"
+        if entry.detail.endswith(ABSENT):
+            return f"{entry.name} — {worked}: {ABSENT}."
+        start, end, _ = attended_hours(entry)
+        return f"{entry.name} — حضور {worked}: من {start}" + (f" إلى {end}." if end else ".")
     if entry.kind == "quiet":
-        return f"{entry.name} في إجازة حتى نهاية {entry.due}. لا تُرسل إليه رسائل." if entry.due >= entry.day else f"انتهت إجازة {entry.name}، وعادت الرسائل إليه."
+        return f"{entry.name} {away_text(entry.due)}. لا تُرسل إليه رسائل." if entry.due >= entry.day else f"{entry.name} رجع إلى العمل، وعادت الرسائل إليه."
     if entry.kind == "cash_void":
         return f"أُلغي من حساب الصندوق سطر سُجّل بالخطأ — {entry.detail.partition(' | ')[2]}: {amount:,} ₪."
     if entry.kind == "cash_count":
