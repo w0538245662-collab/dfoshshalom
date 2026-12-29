@@ -224,26 +224,30 @@ def expense_entry(key, day, reason, amount, source, view, to_main=False):
 FOR_GOOD = "2099-12-31"  # as a last day: stopped until someone brings them back
 
 
-ABSENT = "لم يحضر"
+ABSENT, CAME = "لم يحضر", "حضر"  # instead of the hours
 
 
 def attendance_entry(key, day, name, who, worked, start, end, source, absent=False):
-    """One worker's day. The end may be missing while they are still at work."""
+    """One worker's day: with hours, without them, or not at work. The end may be missing while they are still there."""
     if not re.fullmatch(r"\d{4}-\d\d-\d\d", worked) or parse_due(worked) > day:
         raise ValueError("اختر يومًا حتى اليوم، وليس يومًا قادمًا.")
     if absent:
         return Entry(key, day, "attended", name, 0, f"{who} | {ABSENT}", worked, source)
+    if not start and not end:
+        return Entry(key, day, "attended", name, 0, f"{who} | {CAME}", worked, source)
     clock = r"([01]\d|2[0-3]):[0-5]\d"
     if not re.fullmatch(clock, start) or end and not re.fullmatch(clock, end):
         raise ValueError("اكتب ساعة الدخول، مثل 08:00.")
     if end and end <= start:
         raise ValueError("ساعة الانتهاء يجب أن تكون بعد ساعة الدخول.")
-    return Entry(key, day, "attended", name, 0, f"{who} | {start} | {end}".rstrip(" |") if not end else f"{who} | {start} | {end}", worked, source)
+    return Entry(key, day, "attended", name, 0, f"{who} | {start}" + (f" | {end}" if end else ""), worked, source)
 
 
 def attended_hours(entry):
-    """(start, end or "", minutes worked)"""
+    """(start, end or "", minutes worked); nothing for a day without hours."""
     start, _, end = entry.detail.split(" | ", 1)[1].partition(" | ")
+    if start in {ABSENT, CAME}:
+        return "", "", 0
     minutes = [int(clock[:2]) * 60 + int(clock[3:]) for clock in (start, end) if clock]
     return start, end, minutes[1] - minutes[0] if end else 0
 
@@ -458,10 +462,7 @@ def project(entries, normalize):
         if entry.kind == "cash_main":
             returned[entry.key], moved[entry.key] = entry, -entry.amount
         if entry.kind == "attended":
-            who, _, hours = entry.detail.partition(" | ")
-            attendance.pop((who, entry.due), None)
-            if hours != ABSENT:
-                attendance[who, entry.due] = entry
+            attendance[entry.detail.partition(" | ")[0], entry.due] = entry  # the last one said about a day counts
         if entry.kind == "quiet":
             quiet[entry.detail.partition(" | ")[0]] = entry
         if entry.kind in {"sale_void", "cash_void"}:
@@ -611,11 +612,15 @@ def describe(entry, result):
         return f"صُرف من {CASH} — {entry.detail}: {amount:,} ₪."
     if entry.kind == "cash_main":
         return f"نُقل من {CASH} إلى الصندوق الرئيسي: {amount:,} ₪."
+    if entry.kind == "hired":
+        return f"أُضيف عامل جديد: {entry.name}" + (f" — {entry.detail}." if entry.detail else ".")
     if entry.kind == "attended":
         worked = f"{entry.due[8:]}/{entry.due[5:7]}/{entry.due[:4]}"
         if entry.detail.endswith(ABSENT):
             return f"{entry.name} — {worked}: {ABSENT}."
         start, end, _ = attended_hours(entry)
+        if not start:
+            return f"{entry.name} — {worked}: {CAME}."
         return f"{entry.name} — حضور {worked}: من {start}" + (f" إلى {end}." if end else ".")
     if entry.kind == "quiet":
         return f"{entry.name} {away_text(entry.due)}. لا تُرسل إليه رسائل." if entry.due >= entry.day else f"{entry.name} رجع إلى العمل، وعادت الرسائل إليه."
@@ -740,6 +745,18 @@ class SheetLedger:
             ).execute().get("values", [])
             cells = [[str(cell).strip() for cell in row] + ["", ""] for row in rows]
             return [(name, role) for name, role, *_ in cells if name]
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def append_worker(self, name, role):
+        try:
+            self.values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range=f"{WORKERS_TAB}!A:B",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [[name, role]]},
+            ).execute()
         except Exception as error:
             raise LedgerUnavailable from error
 

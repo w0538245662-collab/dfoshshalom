@@ -714,8 +714,9 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
     # Workers without a registered number are known by their name.
     known = [set(normalize_name(name).split()) for name in staff]
     site.hired = {next((number for name, number in staff.items() if set(normalize_name(name).split()) <= set(normalize_name(worker).split())),
-                       normalize_name(worker)) for worker, _ in workers}  # whose days are counted
+                       normalize_name(worker)): (normalize_name(worker), role) for worker, role in workers}  # whose days are counted
     site.others = {normalize_name(name): name for name, _ in workers if not any(words <= set(normalize_name(name).split()) for words in known)}
+    site.spelled = {entry.detail: entry.name for entry in entries if entry.kind == "phone" and normalize_name(entry.name) == names.get(entry.detail)}
     site.crew = is_crew(phone, view, designers, normalize_name)
     return site
 
@@ -951,7 +952,7 @@ def site_quiet(site, form, event_key, phone):
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
     if event_key not in site.view["results"]:
         phones = {name: number for number, name in site.staff.items()}
-        everyone = {**{name: key for key, name in site.others.items()}, **phones}
+        everyone = {**phones, **{name: key for key, name in site.people()}}
         who, instead, until = everyone.get(form.get("person")), phones.get(form.get("instead"), ""), form.get("until", "")
         if not who:
             raise ValueError("اختر من في إجازة.")
@@ -983,6 +984,43 @@ def site_attend(site, form, event_key, phone):
     return describe(saved, (saved.name, 0, 0, ""))
 
 
+def site_worker(site, form, event_key, phone):
+    """Add a worker, with or without a phone, or the phone of one who has none yet."""
+    if not site.manager:
+        raise ValueError("إضافة العمال عند المسؤولين فقط.")
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    if event_key not in site.view["results"]:
+        name, role = (" ".join(form.get(field, "").replace("|", "/").split())[:60] for field in ("person", "role"))
+        number, key = parse_phone(form.get("phone", "")), normalize_name(name)
+        if form.get("phone") and not number:
+            raise ValueError("رقم الهاتف غير صحيح. اكتبه هكذا: 0501234567")
+        if number and (number in site.view["phones"].values() or number in ALLOWED_SENDERS):
+            raise ValueError("هذا الرقم مسجّل لشخص آخر.")
+        if key in site.others:  # already here, without a number
+            if not number:
+                raise ValueError(f"{name} موجود في قائمة العمال.")
+            if on_holiday(site.view, key, site.today):
+                raise ValueError(f"أرجع {name} إلى العمل أولًا، ثم أضف رقمه.")
+            ledger.append(Entry(event_key, site.today, "phone", site.others[key], 0, number, "", phone))
+        else:
+            if len(key) < 2 or not re.search(r"[^\W\d_]", key):
+                raise ValueError("اكتب اسم العامل.")
+            if normalize_name(role) == "مصمم":
+                raise ValueError("المصمم يرى صفحات أكثر من العامل، ولا يُضاف من هنا. اختر وظيفة أخرى.")
+            if key in site.view["balances"]:
+                raise ValueError("هذا اسم زبون مسجّل. اكتب اسم العامل الكامل.")
+            words = set(key.split())
+            close = next((other for person, other in site.people() for known in (other, site.hired.get(person, ("",))[0])
+                          if known and (words <= set(normalize_name(known).split()) or set(normalize_name(known).split()) <= words)), None)
+            if close:
+                raise ValueError(f"يوجد اسم قريب في القائمة: {close}. اكتب الاسم بطريقة تميّز بينهما.")
+            ledger.append_worker(name, role)
+            ledger.append(Entry(event_key, site.today, "hired", name, 0, role, "", phone),
+                          *([Entry(event_key + "+phone", site.today, "phone", name, 0, number, "", phone)] if number else []))
+    saved = next(entry for entry in ledger.read() if entry.key == event_key)
+    return describe(saved, (saved.name, 0, 0, ""))
+
+
 def site_change(phone, csrf, page, number, form):
     """Apply one submitted form. Returns (saved, text, order number, site) for the next page."""
     # Sending the same form twice gives the same key, so nothing is recorded twice.
@@ -1000,6 +1038,8 @@ def site_change(phone, csrf, page, number, form):
                 reply = site_task(site, form, event_key, phone)
             elif page == "attend":
                 reply = site_attend(site, form, event_key, phone)
+            elif page == "worker":
+                reply = site_worker(site, form, event_key, phone)
             elif page == "quiet":
                 reply = site_quiet(site, form, event_key, phone)
             elif page == "money":
@@ -1328,7 +1368,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(303)
             self.send_header("Set-Cookie", f"staff={board.sign(secret, 'session', '+' + who, board.SESSION_SECONDS)}; Path=/site; "
                                            f"Max-Age={board.SESSION_SECONDS}; HttpOnly; Secure; SameSite=Lax")
-            self.send_header("Location", "/site")
+            self.send_header("Location", "/site/home" if "+" + who in ALLOWED_SENDERS else "/site")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -1347,7 +1387,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.site_enter(short[1])
                 return
             self.send_response(303)  # already signed in on this browser
-            self.send_header("Location", "/site")
+            self.send_header("Location", "/site/home" if phone in ALLOWED_SENDERS else "/site")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -1393,8 +1433,10 @@ class Handler(BaseHTTPRequestHandler):
             html = site.sales_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,4}", query.get("d", "")) else 0, part=query.get("s", ""))
         elif url.path == "/site/money" and site.manager:
             html = site.money_page(query.get("s", ""))
+        elif url.path == "/site/home":
+            html = site.home()
         elif url.path == "/site/workers" and site.manager:
-            html = site.workers_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,2}", query.get("d", "")) else 0)
+            html = site.workers_page(query.get("s", ""), query.get("day", ""))
         elif url.path == "/site/today" and site.manager:
             html = site.today_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,3}", query.get("d", "")) else 0)
         else:
@@ -1430,7 +1472,7 @@ class Handler(BaseHTTPRequestHandler):
         back = form.pop("back", None)
         if page == "task":
             back = back or "1"
-        if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "quick", "money"}:
+        if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "worker", "quick", "money"}:
             self.send_error(404)
             return
         try:
@@ -1449,7 +1491,7 @@ class Handler(BaseHTTPRequestHandler):
         while len(site_results) > 50:
             site_results.popitem(last=False)
         self.send_response(303)
-        came = re.fullmatch(r"(1|mine|sales|money|workers)(?:-([a-z0-9]{1,6}))?", back or "")
+        came = re.fullmatch(r"(1|mine|sales|money|workers)(?:-([a-z0-9]{1,8}))?", back or "")
         where = ("/site/chat" if page == "chat" else {"1": "/site"}.get(came[1], f"/site/{came[1]}") + (f"?s={came[2]}" if came[2] else "") if came else
                  "/site" if back else f"/site/{page}" if page in {"sales", "money"} else f"/site/order/{order}" if order else "/site")
         self.send_header("Location", f"{where}{'&' if '?' in where else '?'}m={shown}" + ("#end" if page == "chat" else ""))
