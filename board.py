@@ -14,7 +14,7 @@ from html import escape
 from urllib.parse import quote
 
 from orders import without_money
-from ledger import deal_parts, same_order, changes_text, CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, attended_hours, ABSENT, away_text, FOR_GOOD, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
+from ledger import reminder_parts, deal_parts, same_order, changes_text, CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, attended_hours, ABSENT, away_text, FOR_GOOD, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -304,7 +304,7 @@ class Site:
 
     def links(self):
         """The sections this person may open."""
-        return [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي"), ("/site/money", "بانتظار الدفع")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد"), ("/site/sales", "الطلبات السريعة")]) + ([("/site/deals", "صفقات محتملة"), ("/site/stock", "المخزون")] if self.manager else []) + [
+        return [("/site", "الطلبات")] + ([("/site/mine", "في مسؤوليتي"), ("/site/money", "بانتظار الدفع")] if self.manager else []) + ([] if self.crew else [("/site/new", "طلب جديد"), ("/site/sales", "الطلبات السريعة")]) + ([("/site/deals", "صفقات محتملة"), ("/site/stock", "المخزون"), ("/site/memo", "مذكراتي")] if self.manager else []) + [
                  ("/site/chat", "محادثة")] + ([("/site/workers", "العمال"), ("/site/today", "ماذا أُنجز")] if self.manager else [])
 
     def home(self):
@@ -314,13 +314,13 @@ class Site:
         if self.manager:
             owing = sum(balance > 0 for _, balance in self.view["balances"].values()) + len(self.view["unpaid"])
             here = sum(day == self.today and not entry.detail.endswith(ABSENT) for (_, day), entry in self.view["attendance"].items())
-            notes |= {"/site/stock": "الموجود والمستعمل", "/site/deals": f"{len(self.view['deals'])} بانتظار الموافقة", "/site/mine": f"{sum(map(self.holds, jobs)) + len(self.my_deals())} عندك", "/site/money": f"{owing} عليهم دفع",
+            notes |= {"/site/stock": "الموجود والمستعمل", "/site/memo": f"{len(self.my_memos())} مكتوبة", "/site/deals": f"{len(self.view['deals'])} بانتظار الموافقة", "/site/mine": f"{sum(map(self.holds, jobs)) + len(self.my_deals())} عندك", "/site/money": f"{owing} عليهم دفع",
                       "/site/workers": f"حضر اليوم {here} من {len(self.hired)}",
-                      "/site/today": f"{len({entry.key for entry in self.entries if entry.day == self.today})} تسجيل اليوم"}
+                      "/site/today": f"{len({entry.key for entry in self.entries if entry.day == self.today and not entry.kind.startswith('reminder')})} تسجيل اليوم"}
         if not self.crew:
             notes["/site/sales"] = "بيع سريع والصندوق"
         colors = {"/site": "#1c4587", "/site/mine": "#17233a", "/site/money": "#b3261e", "/site/new": "#17694a", "/site/sales": "#8a5300",
-                  "/site/chat": "#0f6674", "/site/deals": "#a1336b", "/site/stock": "#3f6212", "/site/workers": "#6b4fa0", "/site/today": "#4a5568"}
+                  "/site/chat": "#0f6674", "/site/deals": "#a1336b", "/site/stock": "#3f6212", "/site/memo": "#7a4a1e", "/site/workers": "#6b4fa0", "/site/today": "#4a5568"}
         return self.page("مطبعة السلام", '<h1>القائمة الرئيسية</h1><nav class="tiles people">' + "".join(
             f'<a href="{path}" style="background:{colors[path]}"><strong>{name}</strong>{notes[path]}</a>' for path, name in self.links()) + "</nav>", "/site/home")
 
@@ -986,6 +986,39 @@ class Site:
                          + '</div></details><p class="empty">اكتب كم استعملت فينقص العدد وحده، وكم وصل فيزيد. كل تغيير يُحفظ باسمك.</p>'
                          + (parts or '<p class="empty">المخزون فارغ الآن.</p>'), "/site/stock")
 
+    def my_memos(self):
+        """Only the memos of the person signed in: the next one first, then those whose message was already sent."""
+        mine = ((number, entry, sent) for number, (entry, sent) in self.view["memos"].items() if reminder_parts(entry)[2] == self.me)
+        return sorted(mine, key=lambda item: (bool(item[2]), item[1].due, reminder_parts(item[1])[1]))
+
+    def memo_page(self, values=None):
+        tomorrow = (date.fromisoformat(self.today) + timedelta(days=1)).isoformat()
+        values, cards = {name: escape(text) for name, text in (values or {}).items()}, ""
+
+        def fields(text="", day=tomorrow, at="08:00"):
+            return (f'<label>ماذا تريد أن تتذكر؟<textarea name="text" rows="2" required minlength="2" maxlength="450">{text}</textarea></label>'
+                    f'<div class="row"><label>يوم التذكير<input type="date" name="day" required min="{self.today}" value="{day}"></label>'
+                    f'<label>الساعة<input type="time" name="time" required min="07:00" max="21:50" value="{at}"></label></div><br>')
+
+        def called(day):
+            return "اليوم" if day == self.today else "غدًا" if day == tomorrow else day_text(day)
+
+        for number, entry, sent in self.my_memos():
+            _, at, _, text = reminder_parts(entry)
+            facts = f'<span class="good">أُرسل التذكير {called(sent)}</span>' if sent else f'<span class="soon">يصلك على الواتساب {called(entry.due)} الساعة {at}</span>'
+            by = self.person(entry.source)
+            if by and entry.source != self.me:
+                facts += f"<span>كتبها {escape(by)}</span>"
+            cards += (f'<div class="card"><b>{escape(text)}</b><div class="facts">{facts}</div><div class="go">'
+                      + self.form("/site/memo", f'<button name="done" value="{number}">خلص</button>') + "</div><details><summary>"
+                      + ("ذكّرني مرة أخرى" if sent else "تغيير الموعد أو النص") + "</summary>"
+                      + self.form("/site/memo", fields(escape(text), tomorrow if sent or entry.due < self.today else entry.due, at)
+                                  + f'<button name="edit" value="{number}">حفظ</button>') + "</details></div>")
+        return self.page("مذكراتي", f'<h1>مذكراتي <span>({len(self.my_memos())})</span></h1>'
+                         '<p class="empty">هذه الصفحة لك وحدك. ما تكتبه هنا، أو ترسله في الواتساب مثل «ذكّرني بكذا»، يبقى حتى تضغط «خلص»، وتصلك رسالة واتساب في موعده.</p>'
+                         f'<div class="box">{self.form("/site/memo", fields(values.get("text", ""), values.get("day", tomorrow), values.get("time", "08:00")) + "<button>حفظ المذكرة</button>")}</div>'
+                         + (f'<br><div class="grid">{cards}</div>' if cards else '<p class="empty">لا توجد مذكرات الآن.</p>'), "/site/memo")
+
     def deal_fields(self, values, button):
         return (f'<label>اسم صاحب العرض<input name="name" required minlength="2" maxlength="120" list="names" value="{values.get("name", "")}"></label>'
                 f'<label>ماذا يريد؟ المقاس والعدد والنوع<textarea name="work" rows="3" required minlength="2" maxlength="450">{values.get("work", "")}</textarea></label>'
@@ -1150,7 +1183,7 @@ class Site:
         day = (date.fromisoformat(self.today) - timedelta(days=back)).isoformat()
         groups, seen = {}, set()
         for entry in self.entries:
-            if entry.day == day and entry.key not in seen:
+            if entry.day == day and entry.key not in seen and not entry.kind.startswith("reminder"):  # memos are private
                 seen.add(entry.key)
                 groups.setdefault(self.person(entry.source) or "بلا اسم", []).append(
                     describe(entry, self.view["results"][entry.key]))

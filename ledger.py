@@ -406,6 +406,7 @@ def project(entries, normalize):
     handlers = {}  # order key -> who follows the order until it is paid
     given = {}  # order key -> its stage when it was handed to that person
     reminders, last_reminder = {}, 0  # number -> reminder still to be sent; the highest number given so far
+    memos = {}  # number -> (reminder, the day it was sent or nothing), until its owner crosses it out
     deal_holders = {}  # number -> the manager who follows that possible deal
     deals, last_deal = {}, 0  # number -> possible deal that waits for an answer; the highest number given so far
     editors = {}  # key of an order or a quick sale -> the entry that edited it last
@@ -553,9 +554,13 @@ def project(entries, normalize):
             deals[number] = replace(entry, day=old_deal.day, source=old_deal.source)
         if entry.kind == "reminder":
             last_reminder = max(last_reminder, reminder_parts(entry)[0])
-            reminders[reminder_parts(entry)[0]] = entry
-        if entry.kind in {"reminder_sent", "reminder_off"}:
+            reminders[reminder_parts(entry)[0]] = entry  # the same number again: a new time or text
+            memos[reminder_parts(entry)[0]] = entry, ""
+        if entry.kind == "reminder_sent" and reminders.pop(int(entry.detail), None):
+            memos[int(entry.detail)] = memos[int(entry.detail)][0], entry.day
+        if entry.kind == "reminder_off":
             reminders.pop(int(entry.detail), None)
+            memos.pop(int(entry.detail), None)
         if entry.kind == "deal_holder":
             number, _, person = entry.detail.partition(" | ")
             deal_holders[int(number)] = person
@@ -622,7 +627,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, deal_holders=deal_holders, reminders=reminders, last_reminder=last_reminder, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, deal_holders=deal_holders, reminders=reminders, last_reminder=last_reminder, memos=memos, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, attendance=attendance, cash=counted + sum(moved.values()))
 
@@ -730,9 +735,9 @@ def describe(entry, result):
         return f"صفقة محتملة رقم {deal_parts(entry)[0]} — {entry.name}: عُدّلت.{note}"
     if entry.kind == "reminder":
         number, at, _, text = reminder_parts(entry)
-        return f"تذكير رقم {number} إلى {entry.name}: {entry.due} الساعة {at} — {text}. تصل رسالة واتساب في هذا الوقت."
+        return f"مذكرة رقم {number} عند {entry.name}: {text}. تصل رسالة واتساب {entry.due} الساعة {at}."
     if entry.kind in {"reminder_sent", "reminder_off"}:
-        return f"تذكير رقم {entry.detail} إلى {entry.name}: " + ("أُرسل." if entry.kind == "reminder_sent" else "أُلغي.")
+        return f"مذكرة رقم {entry.detail} عند {entry.name}: " + ("أُرسل تذكيرها." if entry.kind == "reminder_sent" else "شُطبت من القائمة.")
     if entry.kind == "deal_holder":
         return "صفقة محتملة رقم {} — {}: المسؤول عنها الآن {}.".format(entry.detail.partition(" | ")[0], entry.name, entry.detail.partition(" | ")[2])
     if entry.kind == "deal_approved":

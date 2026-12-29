@@ -956,6 +956,24 @@ def site_stock(site, form, event_key, phone):
     return session.update_stock(item, spec, "set" if change == "zero" else change, amount, False, "", "")
 
 
+def site_memo(site, form, event_key, phone):
+    """A personal memo: a new one, another time or text, or finished. The same steps as in the conversation."""
+    if not site.manager:
+        raise ValueError("المذكرات عند المسؤولين فقط.")
+    session = assistant.Session(sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]), event_key, phone, site.today, normalize_name, name_matches)
+    saved = next((entry for entry in site.entries if entry.key.startswith(event_key + "-")), None)
+    if saved:  # the same form again
+        return describe(saved, (saved.name, 0, 0, ""))
+    chosen = form.get("done") or form.get("edit") or "0"
+    if not re.fullmatch(r"\d{1,6}", chosen):
+        raise ValueError("هذه المذكرة ليست في القائمة الآن.")
+    if form.get("done"):
+        session.cancel_reminder(int(chosen))
+        return "شُطبت المذكرة."
+    session.set_reminder("", form.get("day", ""), form.get("time", ""), form.get("text", ""), int(chosen))
+    return "حُفظت المذكرة، ويصلك تذكير في موعدها."
+
+
 def site_sale(site, form, event_key, phone):
     """Record a quick sale, a petty cash expense or a count of the cash, or take back one recorded by mistake."""
     if site.crew:
@@ -1153,6 +1171,8 @@ def site_change(phone, csrf, page, number, form):
                 reply = site_deal(site, form, event_key, phone)
             elif page == "stock":
                 reply = site_stock(site, form, event_key, phone)
+            elif page == "memo":
+                reply = site_memo(site, form, event_key, phone)
             elif page == "task":
                 reply = site_task(site, form, event_key, phone)
             elif page == "attend":
@@ -1172,7 +1192,7 @@ def site_change(phone, csrf, page, number, form):
         except ValueError as error:
             return False, str(error), number, site
         saved = next((entry for entry in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).read() if entry.key == event_key), None)
-        if page == "stock":
+        if page in {"stock", "memo"}:
             return True, reply, None, site
         if saved is None and page != "chat":
             return False, reply, number, site
@@ -1602,6 +1622,8 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     message_lock.release()
             html = site.stock_page(rows)
+        elif url.path == "/site/memo" and site.manager:
+            html = site.memo_page()
         elif url.path == "/site/home":
             html = site.home()
         elif url.path == "/site/workers" and site.manager:
@@ -1641,7 +1663,7 @@ class Handler(BaseHTTPRequestHandler):
         back = form.pop("back", None)
         if page == "task":
             back = back or "1"
-        if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "worker", "quick", "money", "deals", "stock"}:
+        if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "worker", "quick", "money", "deals", "stock", "memo"}:
             self.send_error(404)
             return
         try:
@@ -1658,6 +1680,10 @@ class Handler(BaseHTTPRequestHandler):
             site.nonce, site.flash = secrets.token_urlsafe(16), (False, text)
             self.site_page(site.deals_page(form), site.nonce)
             return
+        if not saved and page == "memo" and site and site.manager and not {"done", "edit"} & form.keys():
+            site.nonce, site.flash = secrets.token_urlsafe(16), (False, text)
+            self.site_page(site.memo_page(form), site.nonce)
+            return
         shown = secrets.token_hex(8)
         if text:
             site_results[shown] = phone, saved, text
@@ -1666,7 +1692,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(303)
         came = re.fullmatch(r"(1|mine|sales|money|workers)(?:-([a-z0-9]{1,8}))?", back or "")
         where = ("/site/chat" if page == "chat" else {"1": "/site"}.get(came[1], f"/site/{came[1]}") + (f"?s={came[2]}" if came[2] else "") if came else
-                 "/site" if back else f"/site/{page}" if page in {"sales", "money", "deals", "stock"} else f"/site/order/{order}" if order else "/site")
+                 "/site" if back else f"/site/{page}" if page in {"sales", "money", "deals", "stock", "memo"} else f"/site/order/{order}" if order else "/site")
         self.send_header("Location", f"{where}{'&' if '?' in where else '?'}m={shown}" + ("#end" if page == "chat" else ""))
         self.send_header("Content-Length", "0")
         self.end_headers()

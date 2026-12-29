@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -26,7 +26,7 @@ KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "stock_edited": "تعديل اسم صنف في المخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
     "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "frozen": "تجميد طلب", "unfrozen": "إرجاع طلب مجمّد إلى العمل", "reschedule": "موعد تسليم جديد", "edited": "تعديل طلب (رقم | الزبون الآن | الشغل الآن؛ والمبلغ والتاريخ هما السعر والموعد بعد التعديل)",
-    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "reminder": "تذكير بوقت (رقم | الساعة | الهاتف | النص)", "reminder_sent": "تذكير أُرسل", "reminder_off": "تذكير أُلغي", "deal": "صفقة محتملة (رقم | هاتف | العرض)", "deal_edited": "تعديل صفقة محتملة", "deal_holder": "المسؤول عن صفقة محتملة (رقم | الاسم)", "deal_approved": "موافقة على صفقة محتملة", "deal_dropped": "صفقة محتملة لم تتم", "sale_edited": "تعديل بيع سريع لم يُدفع بعد", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
+    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "deal": "صفقة محتملة (رقم | هاتف | العرض)", "deal_edited": "تعديل صفقة محتملة", "deal_holder": "المسؤول عن صفقة محتملة (رقم | الاسم)", "deal_approved": "موافقة على صفقة محتملة", "deal_dropped": "صفقة محتملة لم تتم", "sale_edited": "تعديل بيع سريع لم يُدفع بعد", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -62,7 +62,7 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - لا تقل إنك حفظت شيئًا إلا إذا نجحت الأداة. النظام يضيف سطر تأكيد لكل ما حُفظ قبل ردك، فلا تكرّر التأكيد. إذا لم يبقَ ما تقوله بعد الحفظ فاكتب فقط: تم.
 - send_message ترسل رسالة واتساب الآن إلى شخص رقمه مسجّل. استخدمها فقط إذا طلب المسؤول صراحة في رسالته الأخيرة إرسال شيء إلى شخص محدد. انقل ما طلبه بأمانة ولا تضف مبلغًا أو موعدًا أو وعدًا لم يذكره. إذا كان المستلم زبونًا ولم يكتب المسؤول نص الرسالة، فاعرض النص عليه أولًا وأرسله بعد موافقته.
 - موقع متابعة الطلبات له رابط شخصي: يصل لمن يكتب على واتساب كلمة «الموقع» وحدها.
-- التذكير بوقت محدد: «ذكّرني بكرا الساعة 8 بكذا» أو «ابعت لي رسالة الصبح». احفظه بـ set_reminder، وتصل رسالة واتساب في الوقت نفسه، بين 7:00 و21:50. الصباح بلا ساعة يعني 08:00. التذكير للمرسل نفسه، إلا إذا طُلب أن يصل إلى شخص آخر من المطبعة. لا تضف معه مهمة إلى قائمة الشغل إلا إذا طُلب ذلك. الإلغاء: cancel_reminder. لا يرسل النظام تذكيرًا متكررًا كل يوم.
+- التذكير بوقت محدد: «ذكّرني بكرا الساعة 8 بكذا» أو «ابعت لي رسالة الصبح». وكذلك المذكرة الشخصية: «سجّل لي مذكرة» أو «لا تخليني أنسى». احفظها بـ set_reminder: تبقى مكتوبة في صفحة «مذكراتي» عند صاحبها وحده حتى يشطبها، وتصله رسالة واتساب في وقتها، بين 7:00 و21:50. إذا لم يُذكر يوم فهو غدًا، وإذا لم تُذكر ساعة فهي 08:00، ولا تسأل عنهما. لتغيير موعد مذكرة موجودة أو نصها، أو للتذكير بها مرة أخرى، أعطِ رقمها. التذكير للمرسل نفسه، إلا إذا طُلب أن يصل إلى شخص آخر من المطبعة. لا تضف معه مهمة إلى قائمة الشغل إلا إذا طُلب ذلك. إذا خلصت المذكرة أو أُلغيت: cancel_reminder. المذكرات خاصة: عندك مذكرات المرسل فقط، وما طلب هو تذكير غيره به. لا يرسل النظام تذكيرًا متكررًا كل يوم.
 - لا يمكنك حذف سجل، ولا تغيير الموقع أو البرنامج نفسه. لا تَعِد بذلك."""
 
 
@@ -207,13 +207,14 @@ TOOLS = [
         "name": {**TEXT, "description": "اسم المستلم كما هو مسجّل"},
         "text": {**TEXT, "description": "نص الرسالة كما ستصل إلى المستلم"},
     }),
-    tool("set_reminder", "يحفظ تذكيرًا يصل برسالة واتساب في يوم وساعة محددين، مرة واحدة، إلى المرسل أو إلى شخص مسجّل من المطبعة.", {
+    tool("set_reminder", "يحفظ مذكرة شخصية للمرسل أو لشخص مسجّل من المطبعة، ويرسل تذكيرًا بها في واتساب في يومها وساعتها، مرة واحدة. ويغيّر مذكرة موجودة.", {
         "person": {**TEXT, "description": "اسم من تصله الرسالة، أو نص فارغ للمرسل نفسه"},
-        "day": {**TEXT, "description": "اليوم YYYY-MM-DD"},
-        "time": {**TEXT, "description": "الساعة HH:MM بتوقيت القدس، بين 07:00 و21:50"},
-        "text": {**TEXT, "description": "نص التذكير كما سيقرأه المستلم"},
+        "day": {**TEXT, "description": "اليوم YYYY-MM-DD، أو نص فارغ لغد"},
+        "time": {**TEXT, "description": "الساعة HH:MM بتوقيت القدس، بين 07:00 و21:50، أو نص فارغ للساعة 08:00"},
+        "text": {**TEXT, "description": "نص المذكرة كما سيقرأه المستلم"},
+        "number": {"type": "integer", "description": "رقم مذكرة موجودة لتغيير موعدها أو نصها، أو 0 لمذكرة جديدة"},
     }),
-    tool("cancel_reminder", "يلغي تذكيرًا لم يُرسل بعد.", {"number": {"type": "integer", "description": "رقم التذكير في قائمة التذكيرات"}}),
+    tool("cancel_reminder", "يشطب مذكرة خلصت أو أُلغيت، ولا يصل تذكيرها إن لم يُرسل بعد.", {"number": {"type": "integer", "description": "رقم المذكرة في قائمة المذكرات"}}),
     tool("add_task", "يضيف مهمة ليست طلبًا إلى قائمة الشغل اليومية، مثل شراء مواد.", {
         "text": {**TEXT, "description": "وصف الشغل باختصار، مع اسم الزبون ومن سيعمله إن ذُكرا"},
         "due": {**TEXT, "description": "الموعد YYYY-MM-DD، أو نص فارغ"},
@@ -727,32 +728,41 @@ class Session:
             raise ValueError("تعذّر إرسال الرسالة الآن. لم تُرسل.")
         return self.write(entry)
 
-    def set_reminder(self, person, day, time, text):
+    def memo(self, view, number):
+        """A memo that this person may change: their own, or one they left for someone else."""
+        entry = view["memos"].get(number, (None,))[0]
+        if entry is None or self.sender not in {reminder_parts(entry)[2], entry.source}:
+            raise ValueError(f"لا توجد عندك مذكرة برقم {number}. لم يتغير شيء.")
+        return entry
+
+    def set_reminder(self, person, day, time, text, number=0):
         view, day = project(self.ledger.read(), self.normalize), self.due_date(day)
+        day, time = day or (date.fromisoformat(self.day) + timedelta(days=1)).isoformat(), time or "08:00"
         text = " ".join(clean(text, 2, 500, "نص التذكير").split())
         if not re.fullmatch(r"(?:0[7-9]|1\d|20):[0-5]\d|21:[0-4]\d|21:50", time):
             raise ValueError("التذكير يصل بين 07:00 و21:50 فقط. لم يُحفظ شيء.")
         now = datetime.now(ZoneInfo("Asia/Jerusalem"))
-        if not day or (day, time) <= (max(self.day, f"{now:%Y-%m-%d}"), f"{now:%H:%M}"):
-            raise ValueError("هذا الوقت مضى أو لم يُحدَّد يومه. لم يُحفظ شيء.")
+        if (day, time) <= (max(self.day, f"{now:%Y-%m-%d}"), f"{now:%H:%M}"):
+            raise ValueError("هذا الوقت مضى. لم يُحفظ شيء.")
         staff = staff_phones(view, designer_names(self.ledger.workers(), self.normalize), self.normalize)
         name = self.person(view, person) if person.strip() else next((name for name, phone in staff.items() if phone == self.sender), "المرسل")
         phone = staff.get(name, self.sender)
+        if number:
+            old = self.memo(view, number)
+            name, phone = old.name, reminder_parts(old)[2]
         away = on_holiday(view, phone, day)
         if away and phone != self.sender:
             raise ValueError(f"{away[0]} {away_text(away[1])}، والرسائل إليه متوقفة في هذا اليوم. لم يُحفظ شيء.")
-        key = self.key("reminder", phone, day, time, self.normalize(text))
+        key = self.key("reminder", number, phone, day, time, self.normalize(text))
         if key in view["results"]:
             return self.saved_rows(view, key)
-        return self.write(Entry(key, self.day, "reminder", name, 0, f"{view['last_reminder'] + 1} | {time} | {phone} | {text}", day, self.sender))
+        return self.write(Entry(key, self.day, "reminder", name, 0, f"{number or view['last_reminder'] + 1} | {time} | {phone} | {text}", day, self.sender))
 
     def cancel_reminder(self, number):
         view, key = project(self.ledger.read(), self.normalize), self.key("reminder_off", number)
         if key in view["results"]:
             return self.saved_rows(view, key)
-        if number not in view["reminders"]:
-            raise ValueError(f"لا يوجد تذكير برقم {number} ينتظر الإرسال. لم يتغير شيء.")
-        return self.write(Entry(key, self.day, "reminder_off", view["reminders"][number].name, 0, str(number), "", self.sender))
+        return self.write(Entry(key, self.day, "reminder_off", self.memo(view, number).name, 0, str(number), "", self.sender))
 
     def add_task(self, text, due):
         text, due = clean(text, 2, 300, "وصف الشغل"), self.due_date(due)
@@ -806,9 +816,9 @@ def table(rows):
     return "\n".join(" | ".join(str(cell) for cell in row) for row in rows if row) or "لا يوجد"
 
 
-def snapshot(ledger, entries, view, now, payables):
-    """Shop data for one answer. All allowed senders may see all of it, salaries included."""
-    moves = [entry for entry in entries if entry.kind != "opening"]
+def snapshot(ledger, entries, view, now, payables, sender=""):
+    """Shop data for one answer. All allowed senders may see all of it, salaries included, but only their own memos."""
+    moves = [entry for entry in entries if entry.kind != "opening" and not entry.kind.startswith("reminder")]
     heading = "الحركات المسجّلة"
     if len(moves) > RECENT_ENTRIES:
         heading += f" (آخر {RECENT_ENTRIES} من أصل {len(moves)}؛ الأقدم غير معروض)"
@@ -836,8 +846,9 @@ def snapshot(ledger, entries, view, now, payables):
         "المخزون:\n" + table(ledger.inventory()),
         "صفقات محتملة (لم يُتفق عليها، وليست طلبات ولا ديونًا) — رقم | الاسم | العرض | السعر | الهاتف | موعد المتابعة | المسؤول عنها:\n" + table(
             (number, deal.name, deal_parts(deal)[2], deal.amount or "بلا سعر", deal_parts(deal)[1], deal.due, view["deal_holders"].get(number, "بلا مسؤول")) for number, deal in view["deals"].items()),
-        "تذكيرات تنتظر وقتها — رقم | إلى | اليوم | الساعة | النص:\n" + table(
-            (number, entry.name, entry.due, reminder_parts(entry)[1], reminder_parts(entry)[3]) for number, entry in view["reminders"].items()),
+        "مذكرات المرسل، وما طلب تذكير غيره به — رقم | عند | اليوم | الساعة | النص | حالة التذكير:\n" + table(
+            (number, entry.name, entry.due, reminder_parts(entry)[1], reminder_parts(entry)[3], f"أُرسل {sent}" if sent else "ينتظر وقته")
+            for number, (entry, sent) in view["memos"].items() if sender in {reminder_parts(entry)[2], entry.source}),
         "العمال والرواتب:\n" + table(ledger.payroll()),
         "الأرصدة البنكية:\n" + table(ledger.bank()),
         "الدفعات المستحقة على المطبعة للموردين:\n" + payables,
@@ -883,7 +894,7 @@ def respond(client, ledger, text, event_key, sender, now, history, payables, nor
     for entry in entries:
         if entry.kind == "stock" and entry.key.startswith(event_key + "-"):
             session.apply_stock(entry)
-    data = snapshot(ledger, entries, view, now, payables)
+    data = snapshot(ledger, entries, view, now, payables, sender)
     if earlier:
         data += "\n\nحُفظ من الرسالة الأخيرة نفسها في محاولة سابقة، فلا تحفظه مجددًا:\n" + "\n".join(earlier)
     messages = []
