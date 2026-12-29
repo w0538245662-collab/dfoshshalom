@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import board
 import assistant
 from assistant import AssistantUnavailable, claude_client, respond
-from ledger import (deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
+from ledger import (reminder_parts, deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, edit_entries, approve_entries, can_approve, deal_holder, hand_deal, find_order, is_order_command, is_task_command,
@@ -1261,6 +1261,42 @@ def send_daily_report(api_key, account_id):
     return complete
 
 
+def send_reminders(api_key, account_id):
+    """Send every reminder whose time has come, once each. One that could not go out in time still goes, with its time."""
+    now = datetime.now(ZoneInfo("Asia/Jerusalem"))
+    if now.hour not in AWAKE_HOURS:
+        return
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    view = project(ledger.read(), normalize_name)
+    for number, entry in view["reminders"].items():
+        _, at, phone, text = reminder_parts(entry)
+        if (entry.due, at) > (f"{now:%Y-%m-%d}", f"{now:%H:%M}"):
+            continue
+        late = entry.due != f"{now:%Y-%m-%d}" or int(at[:2]) * 60 + int(at[3:]) + 30 < now.hour * 60 + now.minute
+        kind = "reminder_sent"
+        try:
+            # The fixed message id gives a repeated attempt the same idempotency key.
+            if not send_reply(api_key, account_id, phone[1:] + "@c.us", "reminder-" + entry.key,
+                              f"تذكير: {text}" + (f"\n(كان موعده {entry.due} الساعة {at})" if late else "")):
+                continue
+        except HTTPError as error:
+            print(f"Reminder not sent ({error.code})", flush=True)
+            if error.code in {401, 403, 409, 429} or error.code >= 500:
+                continue  # may pass: tried again in a minute
+            kind = "reminder_off"  # this number does not take messages
+        ledger.append(Entry(f"{kind}-{hashlib.sha256(entry.key.encode()).hexdigest()}", f"{now:%Y-%m-%d}", kind, entry.name, 0, str(number), "", entry.source))
+
+
+def watch_reminders(api_key, account_id):
+    while True:
+        time.sleep(60)
+        try:
+            with message_lock:
+                send_reminders(api_key, account_id)
+        except Exception as error:  # this thread must go on
+            print(f"Reminders not read ({type(error).__name__})", flush=True)
+
+
 def assistant_enabled(message):
     text = message.get("text")
     return bool(os.environ.get("ANTHROPIC_API_KEY") and os.environ.get("PRINT_LEDGER_SHEET_ID")
@@ -1899,6 +1935,8 @@ if __name__ == "__main__":
     if os.environ.get("RENDER_EXTERNAL_URL"):
         Thread(target=keep_awake, args=(os.environ["RENDER_EXTERNAL_URL"],), daemon=True).start()
         if os.environ.get("MESSENGER_AGENT_API_KEY") and os.environ.get("PRINT_WHATSAPP_ACCOUNT_ID"):
+            Thread(target=watch_reminders, args=(os.environ["MESSENGER_AGENT_API_KEY"], os.environ["PRINT_WHATSAPP_ACCOUNT_ID"]),
+                   daemon=True).start()
             Thread(target=watch_own_chat, args=(os.environ["MESSENGER_AGENT_API_KEY"], os.environ["PRINT_WHATSAPP_ACCOUNT_ID"]),
                    daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "10000"))), Handler).serve_forever()

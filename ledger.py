@@ -140,6 +140,12 @@ def edited_parts(entry):
     return int(number), name, work
 
 
+def reminder_parts(entry):
+    """A reminder is stored as "number | HH:MM | phone | text"; its day is the due date."""
+    number, at, phone, text = entry.detail.split(" | ", 3)
+    return int(number), at, phone, text
+
+
 def deal_parts(entry):
     """A possible deal is stored as "number | phone or nothing | work"; its amount is 0 while no price was named."""
     number, phone, work = entry.detail.split(" | ", 2)
@@ -399,6 +405,7 @@ def project(entries, normalize):
     phones = {}  # name key -> latest number, for customers and workers alike
     handlers = {}  # order key -> who follows the order until it is paid
     given = {}  # order key -> its stage when it was handed to that person
+    reminders, last_reminder = {}, 0  # number -> reminder still to be sent; the highest number given so far
     deal_holders = {}  # number -> the manager who follows that possible deal
     deals, last_deal = {}, 0  # number -> possible deal that waits for an answer; the highest number given so far
     editors = {}  # key of an order or a quick sale -> the entry that edited it last
@@ -544,6 +551,11 @@ def project(entries, normalize):
                 ("العرض", deal_parts(old_deal)[2], deal_parts(entry)[2]),
                 ("السعر", *(f"{amount:,} ₪" if amount else "" for amount in (old_deal.amount, entry.amount))), ("موعد المتابعة", old_deal.due, entry.due)) if change[1] != change[2]]
             deals[number] = replace(entry, day=old_deal.day, source=old_deal.source)
+        if entry.kind == "reminder":
+            last_reminder = max(last_reminder, reminder_parts(entry)[0])
+            reminders[reminder_parts(entry)[0]] = entry
+        if entry.kind in {"reminder_sent", "reminder_off"}:
+            reminders.pop(int(entry.detail), None)
         if entry.kind == "deal_holder":
             number, _, person = entry.detail.partition(" | ")
             deal_holders[int(number)] = person
@@ -610,7 +622,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, deal_holders=deal_holders, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, deal_holders=deal_holders, reminders=reminders, last_reminder=last_reminder, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, attendance=attendance, cash=counted + sum(moved.values()))
 
@@ -716,6 +728,11 @@ def describe(entry, result):
                 + (f" — المتابعة {entry.due}" if entry.due else "") + ". لم يُفتح طلب، ولم يتغير حساب أحد.")
     if entry.kind == "deal_edited":
         return f"صفقة محتملة رقم {deal_parts(entry)[0]} — {entry.name}: عُدّلت.{note}"
+    if entry.kind == "reminder":
+        number, at, _, text = reminder_parts(entry)
+        return f"تذكير رقم {number} إلى {entry.name}: {entry.due} الساعة {at} — {text}. تصل رسالة واتساب في هذا الوقت."
+    if entry.kind in {"reminder_sent", "reminder_off"}:
+        return f"تذكير رقم {entry.detail} إلى {entry.name}: " + ("أُرسل." if entry.kind == "reminder_sent" else "أُلغي.")
     if entry.kind == "deal_holder":
         return "صفقة محتملة رقم {} — {}: المسؤول عنها الآن {}.".format(entry.detail.partition(" | ")[0], entry.name, entry.detail.partition(" | ")[2])
     if entry.kind == "deal_approved":
