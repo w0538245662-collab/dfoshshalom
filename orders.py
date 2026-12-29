@@ -3,7 +3,7 @@
 import re
 from datetime import date, timedelta
 
-from ledger import (CANCELLED, DELIVERED, JOB_STATUSES, ORDER_RECEIPT, REPAIR, SHOP, Entry, describe, first_stage, free, free_text, is_open, job_line, order_label,
+from ledger import (order_entries, deal_parts, CANCELLED, DELIVERED, JOB_STATUSES, ORDER_RECEIPT, REPAIR, SHOP, Entry, describe, first_stage, free, free_text, is_open, job_line, order_label, edited_parts, parse_phone,
                     order_number, order_work, parse_amount, parse_due, project, stage_text, task_parts, why_frozen, WHY_FROZEN)
 
 # The people who run the shop; anyone else is a customer or a worker.
@@ -99,6 +99,34 @@ def find_staff(person, staff):
     return next(name for name, phone in staff.items() if phone in phones) if len(phones) == 1 else None
 
 
+def can_approve(phone):
+    """Who turns a possible deal into an order: the managers, except the one who runs the workers."""
+    return phone in ALLOWED_SENDERS and phone != PRODUCTION_PHONE
+
+
+def approve_entries(deal, view, price, deposit, due, key, day, sender, normalize, match):
+    """The rows that open the order of an approved deal and close the deal, written together."""
+    if not can_approve(sender):
+        raise ValueError("الموافقة على صفقة محتملة عند سالم وإدارة المطبعة والمصمم.")
+    if price < 1:
+        raise ValueError("اكتب السعر المتفق عليه، حتى يُفتح الطلب.")
+    _, phone, work = deal_parts(deal)
+    wanted = normalize(deal.name)
+    if wanted == normalize(SHOP):
+        raise ValueError("شغل المطبعة نفسها يُفتح من صفحة طلب جديد.")
+    name = view["balances"].get(wanted, (deal.name, 0))[0]
+    close = [] if wanted in view["balances"] else match(wanted, [known for known, _ in view["balances"].values()])
+    if close:
+        raise ValueError(f"يوجد زبون مسجّل باسم قريب: {close[0]}. عدّل اسم الزبون في الصفقة أولًا: كما هو مسجّل إذا كان هو نفسه، أو باسم يميّزه.")
+    due = parse_due(due) if due else ""
+    if due and due < day:
+        raise ValueError("اختر من الرزنامة تاريخ اليوم أو تاريخًا بعده.")
+    if view["phones"].get(wanted):
+        phone = ""  # a registered customer keeps the number they have
+    return [*order_entries(key, day, name, price, work, deposit, due, sender, view, phone),
+            Entry(key + "+deal", day, "deal_approved", deal.name, 0, deal.detail, "", sender)]
+
+
 def is_crew(phone, view, designers, normalize):
     """A worker: neither a manager nor the designer. Workers never see money."""
     return bool(phone) and phone not in ALLOWED_SENDERS and phone not in {
@@ -154,6 +182,56 @@ def freeze_entries(job, view, freeze, key, day, sender, why=""):
     why = " ".join(why.split())[:300]
     return [Entry(key, day, "frozen" if freeze else "unfrozen", job.name, 0, job.detail, "", sender)] + (
         [Entry(key + "+why", day, "note", job.name, 0, f"طلب رقم {number}: {WHY_FROZEN}{why}", "", sender)] if freeze and why else [])
+
+
+def edit_entries(job, view, name, phone, work, amount, due, key, day, sender, normalize, match):
+    """The rows that correct an order's customer, phone, work, price and date. Texts are the full new values;
+    an empty phone means no change. match finds registered names that are close to a new one."""
+    number, before = order_number(job), normalize(job.name)
+    if view["statuses"][job.key] == CANCELLED:
+        raise ValueError(f"الطلب {number} ملغي. لم يتغير شيء.")
+    name, work = (" ".join(text.replace("|", "/").split()) for text in (name, work))
+    repair = REPAIR if free(job) and order_work(job).startswith(REPAIR) else ""
+    if work == " ".join(order_work(job).removeprefix(repair).replace("|", "/").split()):
+        work = order_work(job).removeprefix(repair)  # kept as it was written
+    if not 2 <= len(name) <= 120:
+        raise ValueError("اكتب اسم الزبون الكامل.")
+    if not 1 <= len(work) <= 500:
+        raise ValueError("اكتب تفاصيل الشغل، حتى 500 حرف.")
+    after = normalize(name)
+    if after != before:
+        if normalize(SHOP) in {before, after}:
+            raise ValueError("شغل المطبعة نفسها لا يُنقل إلى زبون، ولا العكس. افتحوا طلبًا جديدًا.")
+        if after in view["balances"]:
+            name = view["balances"][after][0]
+        else:
+            close = match(after, [known for other, (known, _) in view["balances"].items() if other != before])
+            if close:
+                raise ValueError(f"يوجد اسم قريب مسجّل: {close[0]}. إذا كان هو المقصود فاكتبه كما هو مسجّل، وإلا فاكتب اسمًا يميّز بينهما.")
+    if free(job):
+        amount = 0
+    else:
+        paid = job.amount - view["dues"][job.key]
+        if amount < 1:
+            raise ValueError("اكتب السعر بالأرقام بالشيكل.")
+        if amount < paid:
+            raise ValueError(f"دفع الزبون {paid:,} ₪ على هذا الطلب، فلا يمكن أن يكون السعر أقل من ذلك. لم يتغير شيء.")
+    due = parse_due(due) if due else ""
+    if due and due != job.due and due < day:
+        raise ValueError("اختر من الرزنامة تاريخ اليوم أو تاريخًا بعده.")
+    rows, known = [], view["phones"].get(after)
+    if (name, repair + work, amount, due) != (job.name, order_work(job), job.amount, job.due):
+        rows.append(Entry(key, day, "edited", job.name, amount, f"{number} | {name} | {repair}{work}", due, sender))
+    if phone:
+        parsed = parse_phone(phone)
+        if not parsed:
+            raise ValueError("اكتب رقم الهاتف هكذا: 0501234567")
+        # Moving the order to a customer with a number of their own leaves that number alone.
+        if parsed != known and not (after != before and known and parsed == view["phones"].get(before)):
+            rows.append(Entry(key + "+phone" if rows else key, day, "phone", name, 0, parsed, "", sender))
+    if not rows:
+        raise ValueError("لم يتغير شيء في معلومات الطلب.")
+    return rows
 
 
 def daily_tasks(view, designers, today, normalize):
@@ -484,7 +562,7 @@ def notices(entries, view, designers, normalize, known=None, former=frozenset())
             text = ("مطبعة السلام — " + ("خلص شغل سريع، بقي استلام المبلغ" if done else "شغل سريع عندك الآن") + (f"\n{'أنهاه' if done else 'من'}: {by}" if by else "")
                     + f"\nالزبون: {sale.name}\n{customer_phone(sale, view, normalize)}\nالشغل: {without_money(sale.detail) if crew else sale.detail}"
                     + ("" if crew else f"\nالمبلغ: {sale.amount:,} ₪" + ("" if owed else "، مدفوع") + (f"\nموعد الدفع: {sale.due}" if owed and sale.due else ""))
-                    + ("\nعند استلام المبلغ سجّله من الموقع، في صفحة المبيعات." if done else
+                    + ("\nعند استلام المبلغ سجّله من الموقع، في صفحة الطلبات السريعة." if done else
                        "\nعند الانتهاء، أو لتحويله إلى شخص آخر: افتح الموقع. اكتب «الموقع» ليصلك الرابط."))
             result.append((entry, phone, text, "المسؤول " + next((name for name, number in staff.items() if number == phone), person)))
         if entry.kind in {"frozen", "unfrozen"}:
@@ -504,6 +582,22 @@ def notices(entries, view, designers, normalize, known=None, former=frozenset())
                 + f"\nالزبون: {job.name}\nالشغل: {without_money(order_work(job)) if hidden else order_work(job)}\nالمرحلة: {stage}"
                 + (f"\nالسبب: {why}" if why else "") + (f"\nمن: {by}" if by else "")
                 + ("\nعندما يرجع الطلب إلى العمل تصلك رسالة." if entry.kind == "frozen" else f"\nموعد التسليم: {job.due or 'غير محدد'}"), f"المسؤول {person}"))
+        if entry.kind == "edited" and entry.key in view["edits"]:
+            job = find_order(view, edited_parts(entry)[0])
+            phone, person = responsible(job, view, staff, designers, normalize)
+            if phone == entry.source or not is_open(job, view):
+                continue
+            hidden = is_crew(phone, view, designers, normalize) or view["statuses"][job.key] == "تصميم"
+            changes = [change for change in view["edits"][entry.key][1] if not hidden or change[0] != "السعر" and (
+                change[0] != "الشغل" or without_money(change[1]) != without_money(change[2]))]
+            if not changes:
+                continue
+            by = next((name for name, known_phone in staff.items() if known_phone == entry.source), "")
+            result.append((entry, phone, (
+                f"مطبعة السلام — عُدّلت معلومات طلب {order_number(job)}\nالزبون: {job.name}\n{customer_phone(job, view, normalize)}\n"
+                f"الشغل: {without_money(order_work(job)) if hidden else order_work(job)}\nموعد التسليم: {job.due or 'غير محدد'}"
+                + ("" if hidden or free(job) else f"\nالسعر: {job.amount:,} ₪")
+                + f"\nما تغيّر: {'، '.join(change[0] for change in changes)}" + (f"\nمن: {by}" if by else "")), f"المسؤول {person}"))
         if entry.kind == "handler":
             stage, person, detail = entry.detail.split(" | ", 2)
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == detail

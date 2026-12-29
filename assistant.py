@@ -10,8 +10,8 @@ import sys
 from datetime import date
 from functools import lru_cache
 
-from ledger import (JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, away_text, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
-from orders import (ALLOWED_SENDERS, freeze_entries, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
+from ledger import (deal_entry, deal_parts, free, order_work, JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, away_text, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
+from orders import (ALLOWED_SENDERS, approve_entries, edit_entries, freeze_entries, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
 MODEL = "claude-opus-5-6"
@@ -22,9 +22,9 @@ REPLY_LIMIT = 4000
 CUSTOMER_KINDS = {"customer", "debt", "receipt", "check", "order"}
 KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
-    "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
-    "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "frozen": "تجميد طلب", "unfrozen": "إرجاع طلب مجمّد إلى العمل", "reschedule": "موعد تسليم جديد",
-    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
+    "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "stock_edited": "تعديل اسم صنف في المخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
+    "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "frozen": "تجميد طلب", "unfrozen": "إرجاع طلب مجمّد إلى العمل", "reschedule": "موعد تسليم جديد", "edited": "تعديل طلب (رقم | الزبون الآن | الشغل الآن؛ والمبلغ والتاريخ هما السعر والموعد بعد التعديل)",
+    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "deal": "صفقة محتملة (رقم | هاتف | العرض)", "deal_edited": "تعديل صفقة محتملة", "deal_approved": "موافقة على صفقة محتملة", "deal_dropped": "صفقة محتملة لم تتم", "sale_edited": "تعديل بيع سريع لم يُدفع بعد", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -42,12 +42,14 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - save_record للزبائن والديون والمقبوضات والشيكات المستلمة والأسعار. open_order لفتح بطاقة طلب شغل جديد. add_product لصنف جديد في المنيو. set_job_status لنقل الطلب بين المراحل. update_stock لكمية المخزون: وصول كمية أو استهلاكها أو تصحيح العدد أو صنف جديد. set_balance لتصحيح رصيد خاطئ فقط. set_payment_date لموعد وعد به زبون عليه دين، مع سبب التأخير إن ذُكر. save_note لأي معلومة أخرى مفيدة، مثل توضيح أن اسمين لجهة واحدة.
 - كل شغل جديد لزبون هو طلب له رقم: افتحه بـ open_order. سعر الطلب يُضاف تلقائيًا إلى رصيد الزبون والعربون يُخصم، فلا تسجّلهما مرة أخرى كدين أو مقبوض. إذا لم يُذكر السعر فاسأل عنه قبل الفتح.
 - شغل بلا سعر هو أيضًا طلب له رقم: افتحه بـ open_free_order. التصليح أو التعديل لشغل سابق لزبون: repair=true واسم الزبون، ويذهب إلى التنفيذ. شغل للمطبعة نفسها، مثل تصميم باب المطبعة: repair=false والاسم «المطبعة»، ويبدأ عند المصمم. لا يتغير حساب أحد، ولا تسأل عن السعر. إذا كان شغلًا جديدًا لزبون ولم يُذكر سعره فهو ليس من هذا النوع، فاسأل عن السعر. add_task فقط لمهمة ليست تصليحًا ولا تصميمًا ولا إنتاجًا، مثل شراء مواد، وعند انتهائها finish_task. لا تحفظ شغلًا مطلوبًا كملاحظة. قائمة الشغل تعني الطلبات المفتوحة وهذه المهام معًا.
-- البيع السريع: شغل صغير خلص ودُفع كله في الحال، مثل «بعت كروت ب 80 كاش» أو «زبون سريع طباعة 50». سجّله بـ record_sale، ولا تفتح له طلبًا ولا زبونًا ولا تسجّله كمقبوض، ولا تسأل عن الاسم. إذا خلص الشغل ولم يدفع الزبون شيئًا بعد فهو record_sale بطريقة «لم يدفع بعد» مع اسم الزبون وموعد الدفع إن ذُكر، ولا يُحسب في المبيعات حتى يُستلم المبلغ. عندما يدفع زبون مذكور في قائمة «بيع سريع لم يُدفع بعد» استعمل collect_sale وليس مقبوضًا؛ وإذا كان عليه أيضًا دين ولم يتضح عن ماذا دفع فاسأل. شغل سريع لم يخلص بعد: record_sale بطريقة «لم يدفع بعد» مع holder، وهو من عنده الشغل. لتحويله إلى شخص آخر أو لتسجيل أنه خلص update_quick_job، والنظام يرسل الإشعار وحده. إذا دفع جزءًا فقط فهو طلب عادي. إلغاء بيع سُجّل بالخطأ يكون من صفحة المبيعات في الموقع فقط.
-- الصندوق الصغير (קופה קטנה) هو الكاش الموجود في المطبعة: يدخله البيع السريع المدفوع كاش وحده، دون التحويل ودفعات الطلبات. ما يُصرف منه لحاجات المكتب، مثل «أخذنا 30 من الصندوق للقهوة»، سجّله بـ record_expense. مصروف لم يُذكر أنه من الصندوق ولا أنه لحاجات المكتب الصغيرة: اسأل من أين دُفع. نقل مبلغ منه إلى الصندوق الرئيسي (קופה ראשית): record_expense مع to_main=true. تصحيح مبلغ الصندوق يكون من صفحة المبيعات في الموقع فقط.
+- البيع السريع: شغل صغير خلص ودُفع كله في الحال، مثل «بعت كروت ب 80 كاش» أو «زبون سريع طباعة 50». سجّله بـ record_sale، ولا تفتح له طلبًا ولا زبونًا ولا تسجّله كمقبوض، ولا تسأل عن الاسم. إذا خلص الشغل ولم يدفع الزبون شيئًا بعد فهو record_sale بطريقة «لم يدفع بعد» مع اسم الزبون وموعد الدفع إن ذُكر، ولا يُحسب في المبيعات حتى يُستلم المبلغ. عندما يدفع زبون مذكور في قائمة «بيع سريع لم يُدفع بعد» استعمل collect_sale وليس مقبوضًا؛ وإذا كان عليه أيضًا دين ولم يتضح عن ماذا دفع فاسأل. شغل سريع لم يخلص بعد: record_sale بطريقة «لم يدفع بعد» مع holder، وهو من عنده الشغل. لتحويله إلى شخص آخر أو لتسجيل أنه خلص update_quick_job، والنظام يرسل الإشعار وحده. إذا دفع جزءًا فقط فهو طلب عادي. إلغاء بيع سُجّل بالخطأ يكون من صفحة الطلبات السريعة في الموقع فقط.
+- الصندوق الصغير (קופה קטנה) هو الكاش الموجود في المطبعة: يدخله البيع السريع المدفوع كاش وحده، دون التحويل ودفعات الطلبات. ما يُصرف منه لحاجات المكتب، مثل «أخذنا 30 من الصندوق للقهوة»، سجّله بـ record_expense. مصروف لم يُذكر أنه من الصندوق ولا أنه لحاجات المكتب الصغيرة: اسأل من أين دُفع. نقل مبلغ منه إلى الصندوق الرئيسي (קופה ראשית): record_expense مع to_main=true. تصحيح مبلغ الصندوق يكون من صفحة الطلبات السريعة في الموقع فقط.
 - من سُجّل في إجازة لا تُرسل إليه رسائل حتى تنتهي. ومثله من هو متوقف عن العمل. تسجيل الإجازة أو التوقيف أو الإرجاع إلى العمل يكون من صفحة العمال في الموقع فقط.
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده، ويرسل للزبون الجديد مع أول طلب ترحيبًا بأن العمل بدأ إذا كان رقمه مسجّلًا، فلا ترسل ذلك بنفسك. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز والمبلغ المتفق عليه. الزبائن المسجّلون قبل 27/12/2026 لا تصلهم رسائل تلقائية. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
 - مراحل الطلب: تصميم (عند المصمم)، ثم طباعة، أو تحضير إذا كان الشغل قارمة أو يحتاج تجهيزًا، ثم تركيب (بانتظار التركيب عند الزبون)، ثم تم التسليم (ومنه تم التركيب). «تنفيذ» عند العمال بدون تحديد طباعة أو تحضير. «جاهز» فقط لشغل يستلمه الزبون بنفسه. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة. إيقاف الشغل مؤقتًا على طلب ليس إلغاء ولا مرحلة: freeze_order، ويبقى حساب الزبون كما هو، وبه أيضًا يرجع الطلب إلى العمل. اكتب السبب إن ذُكر، ولا تؤخر التجميد للسؤال عنه. النظام يخبر من عنده الطلب وحده.
 - كل طلب يتابعه شخص حتى يُدفع كل المبلغ. لتحويله إلى شخص آخر transfer_order، ولتغيير موعد التسليم set_delivery_date. «الطلب مغلق» تعني أنه سُلّم ودُفع كاملًا: سجّل الباقي كمقبوض عليه ثم «تم التسليم». وإذا دفع الزبون كل الباقي وكان الطلب بعد مرحلة التصميم فسجّل المقبوض ثم «تم التسليم» أيضًا.
+- صفقة محتملة: عرض أو استفسار لم يُتفق عليه بعد، مثل «فلان سأل عن قارمة» أو «سجّل عرضًا لفلان». سجّله بـ save_deal، ولا تفتح له طلبًا ولا زبونًا ولا دينًا، ولا تسأل عن السعر إن لم يُذكر. عندما يقول المسؤول إن الصفقة تمت أو وافق عليها: approve_deal، فتصير طلبًا في التصميم؛ والسعر المتفق عليه لازم. إذا لم تتم: drop_deal. تعديل صفقة يكون من صفحة «صفقات محتملة» في الموقع.
+- لتصحيح معلومات طلب موجود (اسم الزبون أو الهاتف أو تفاصيل الشغل أو السعر) edit_order، ولا تفتح طلبًا جديدًا ولا تعدّل الرصيد: حساب الزبون يتغير وحده مع السعر. إذا قيل «أضف كذا» فاكتب التفاصيل كاملة: القديمة مع الإضافة.
 - إذا كانت الدفعة عن طلب محدد فضع رقمه في order_number، وطريقة الدفع إن ذُكرت (نقدا، تحويل بنكي) في detail. إذا كان على الزبون أكثر من طلب غير مدفوع ولم يتضح أيها المقصود فاسأل.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
 - إذا كان الاسم غير مسجّل، فلا تضع new_customer=true إلا إذا قال المسؤول إنه زبون جديد أو أكّد ذلك. غير ذلك اسأل أولًا.
@@ -117,6 +119,20 @@ TOOLS = [
         "new_customer": {"type": "boolean",
                          "description": "true فقط إذا صرّح المسؤول أنه زبون جديد أو أكّد ذلك"},
     }),
+    tool("save_deal", "يسجّل صفقة محتملة: عرضًا لم يُتفق عليه بعد. لا يفتح طلبًا ولا يغيّر حسابًا.", {
+        "name": {**TEXT, "description": "اسم صاحب العرض"},
+        "phone": {**TEXT, "description": "رقم هاتفه، أو نص فارغ"},
+        "work": {**TEXT, "description": "ماذا يريد: النوع والمقاس والكمية"},
+        "price": {"type": "integer", "description": "السعر المعروض، أو 0 إذا لم يُذكر"},
+        "day": {**TEXT, "description": "موعد المتابعة معه YYYY-MM-DD، أو نص فارغ"},
+    }),
+    tool("approve_deal", "يحوّل صفقة محتملة تمت الموافقة عليها إلى طلب في مرحلة التصميم، ويضيف سعرها إلى حساب الزبون.", {
+        "number": {"type": "integer", "description": "رقم الصفقة في قائمة الصفقات المحتملة"},
+        "price": {"type": "integer", "description": "السعر المتفق عليه، أو 0 لاستعمال السعر المسجّل في الصفقة"},
+        "deposit": {"type": "integer", "description": "العربون المقبوض الآن، أو 0"},
+        "due": {**TEXT, "description": "موعد التسليم YYYY-MM-DD، أو نص فارغ"},
+    }),
+    tool("drop_deal", "يُخرج من القائمة صفقة محتملة لم تتم.", {"number": {"type": "integer", "description": "رقم الصفقة"}}),
     tool("open_free_order", "يفتح بطاقة طلب بلا سعر: تصليح لزبون، أو شغل للمطبعة نفسها. لا يغيّر أي رصيد.", {
         "name": {**TEXT, "description": "اسم الزبون الكامل كما هو مسجّل، أو «المطبعة» لشغل المطبعة نفسها"},
         "work": {**TEXT, "description": "وصف الشغل، ومن سيعمله إن ذُكر"},
@@ -139,6 +155,14 @@ TOOLS = [
         "order_number": {"type": "integer"},
         "freeze": {"type": "boolean", "description": "true للتجميد، false للإرجاع إلى العمل"},
         "reason": {**TEXT, "description": "سبب التجميد إن ذُكر، مثل: الزبون أوقف العمل، أو لم يدفع العربون. غير ذلك نص فارغ"},
+    }),
+    tool("edit_order", "يعدّل معلومات طلب موجود. ما لا يتغير يُترك نصًا فارغًا، والسعر 0. النظام يخبر من عنده الطلب وحده.", {
+        "order_number": {"type": "integer"},
+        "name": {**TEXT, "description": "اسم الزبون الصحيح، أو نص فارغ"},
+        "phone": {**TEXT, "description": "رقم هاتف الزبون، أو نص فارغ"},
+        "work": {**TEXT, "description": "تفاصيل الشغل كاملة بعد التعديل، أو نص فارغ"},
+        "price": {"type": "integer", "description": "السعر الكامل الجديد، أو 0 إذا لم يتغير"},
+        "day": {**TEXT, "description": "موعد التسليم الجديد YYYY-MM-DD، أو نص فارغ"},
     }),
     tool("set_delivery_date", "يغيّر موعد تسليم طلب مفتوح.", {
         "order_number": {"type": "integer"},
@@ -441,6 +465,54 @@ class Session:
             raise ValueError(f"لا يوجد طلب برقم {order_number}.")
         return self.write(*freeze_entries(job, view, bool(freeze), key, self.day, self.sender, reason))
 
+    def deal(self, view, number):
+        if number not in view["deals"]:
+            raise ValueError(f"لا توجد صفقة محتملة برقم {number}. لم يتغير شيء.")
+        return view["deals"][number]
+
+    def saved_rows(self, view, *keys):
+        rows = [entry for entry in self.ledger.read() if entry.key in keys]
+        return "\n".join(self.confirm(describe(row, view["results"][row.key])) for row in rows)
+
+    def save_deal(self, name, phone, work, price, day):
+        check_amount(price, 0)
+        view, key = project(self.ledger.read(), self.normalize), self.key("deal", self.normalize(name), work, price, day)
+        if key in view["results"]:
+            return self.saved_rows(view, key)
+        return self.write(deal_entry(key, self.day, name, phone, work, price, self.due_date(day), self.sender, view))
+
+    def approve_deal(self, number, price, deposit, due):
+        check_amount(price, 0)
+        check_amount(deposit, 0)
+        view, key = project(self.ledger.read(), self.normalize), self.key("approve", number)
+        if key not in view["results"]:
+            deal = self.deal(view, number)
+            self.ledger.append(*approve_entries(deal, view, price or deal.amount, deposit, self.due_date(due), key, self.day, self.sender, self.normalize, self.match))
+            view = project(self.ledger.read(), self.normalize)
+        return self.saved_rows(view, key, key + "+deposit")
+
+    def drop_deal(self, number):
+        view, key = project(self.ledger.read(), self.normalize), self.key("drop", number)
+        if key in view["results"]:
+            return self.saved_rows(view, key)
+        deal = self.deal(view, number)
+        return self.write(Entry(key, self.day, "deal_dropped", deal.name, 0, deal.detail, "", self.sender))
+
+    def edit_order(self, order_number, name, phone, work, price, day):
+        view, key = project(self.ledger.read(), self.normalize), self.key("edit", order_number, name, phone, work, price, day)
+        if key in view["results"]:
+            return self.confirm(describe(next(entry for entry in self.ledger.read() if entry.key == key), view["results"][key]))
+        job = find_order(view, order_number)
+        if job is None:
+            raise ValueError(f"لا يوجد طلب برقم {order_number}.")
+        if price:
+            check_amount(price)
+            if free(job):
+                raise ValueError("هذا الطلب بدون دفع، ولا يُضاف له سعر. الشغل المدفوع يُفتح كطلب جديد.")
+        old = order_work(job).removeprefix(REPAIR) if free(job) else order_work(job)
+        return self.write(*edit_entries(job, view, name or job.name, phone, work or old, price or job.amount, self.due_date(day) or job.due,
+                                        key, self.day, self.sender, self.normalize, self.match))
+
     def set_delivery_date(self, order_number, day):
         view = project(self.ledger.read(), self.normalize)
         job = find_order(view, order_number)
@@ -532,12 +604,36 @@ class Session:
 
     def apply_stock(self, entry):
         """Bring the inventory tab in line with a stock entry; safe to repeat."""
+        if entry.kind == "stock_edited":
+            item, old_spec, spec, unit, category = entry.detail.split(" | ")
+            exact, _ = self.find_stock(item, old_spec)
+            if exact:
+                self.ledger.edit_stock(exact[0][0], entry.name, category, spec, unit, entry.day)
+            return
         old, new, unit, spec = entry.detail.split(" | ", 3)
         exact, _ = self.find_stock(entry.name, spec)
         if not exact and not old:
             self.ledger.append_stock(entry.name, entry.due, spec, stock_number(new), unit, entry.day)
         elif exact and stock_number(exact[0][1][3]) == stock_number(old) and old != new:
             self.ledger.set_stock(exact[0][0], stock_number(new), entry.day)
+
+    def edit_stock(self, item, spec, name, new_spec, unit, category):
+        """Correct the name, size, unit or category of an item. The log row comes first, as with quantities."""
+        name, new_spec = clean(name, 2, 120, "الصنف").replace("|", "/"), clean(new_spec, 0, 200, "المواصفة").replace("|", "/")
+        unit, category = clean(unit, 1, 45, "الوحدة").replace("|", "/"), clean(category, 0, 120, "الفئة").replace("|", "/")
+        exact, _ = self.find_stock(item, spec)
+        if len(exact) != 1:
+            raise ValueError("هذا الصنف ليس في المخزون الآن. لم يتغير شيء.")
+        row, cells = exact[0]
+        if (name, new_spec, unit, category) == (cells[0], cells[2], cells[4], cells[1]):
+            raise ValueError("لم يتغير شيء في معلومات الصنف.")
+        if any(number != row for number, _ in self.find_stock(name, new_spec)[0]):
+            raise ValueError("يوجد صنف آخر بهذا الاسم والمقاس. لم يتغير شيء.")
+        entry = Entry(self.key("stock_edited", item, spec), self.day, "stock_edited", name, 0,
+                      " | ".join(text.replace("|", "/") for text in (cells[0], cells[2], new_spec, unit, category)), "", self.sender)
+        confirmation = self.write(entry)
+        self.apply_stock(entry)
+        return confirmation
 
     def update_stock(self, item, spec, change, quantity, new_item, unit, category):
         item = clean(item, 2, 120, "الصنف").replace("|", "/")
@@ -643,7 +739,7 @@ class Session:
 
     def run(self, block):
         handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "collect_sale": self.collect_sale, "update_quick_job": self.update_quick_job, "record_expense": self.record_expense, "set_balance": self.set_balance,
-                    "set_job_status": self.set_job_status, "transfer_order": self.transfer_order, "freeze_order": self.freeze_order,
+                    "set_job_status": self.set_job_status, "transfer_order": self.transfer_order, "freeze_order": self.freeze_order, "edit_order": self.edit_order, "save_deal": self.save_deal, "approve_deal": self.approve_deal, "drop_deal": self.drop_deal,
                     "set_delivery_date": self.set_delivery_date, "open_order": self.open_order, "open_free_order": self.open_free_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
                     "update_stock": self.update_stock,
@@ -689,6 +785,8 @@ def snapshot(ledger, entries, view, now, payables):
         collection_list(view, now.date().isoformat()),
         "المنيو — الصنف | الوحدة | السعر | التوصيل | خيارات التوصيل | التركيب:\n" + table(ledger.menu()),
         "المخزون:\n" + table(ledger.inventory()),
+        "صفقات محتملة (لم يُتفق عليها، وليست طلبات ولا ديونًا) — رقم | الاسم | العرض | السعر | الهاتف | موعد المتابعة:\n" + table(
+            (number, deal.name, deal_parts(deal)[2], deal.amount or "بلا سعر", deal_parts(deal)[1], deal.due) for number, deal in view["deals"].items()),
         "العمال والرواتب:\n" + table(ledger.payroll()),
         "الأرصدة البنكية:\n" + table(ledger.bank()),
         "الدفعات المستحقة على المطبعة للموردين:\n" + payables,

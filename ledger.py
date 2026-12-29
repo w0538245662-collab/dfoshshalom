@@ -128,6 +128,47 @@ def order_work(job):
     return match[2] if match else job.detail
 
 
+def same_order(detail, job):
+    """Whether a row's detail is about this order, also when the order was edited since: its number never changes."""
+    match = ORDER_DETAIL.fullmatch(detail)
+    return detail == job.detail or bool(match) and int(match[1]) == order_number(job)
+
+
+def edited_parts(entry):
+    """An edited order is stored under the customer it had before, as "number | customer now | work now"."""
+    number, name, work = entry.detail.split(" | ", 2)
+    return int(number), name, work
+
+
+def deal_parts(entry):
+    """A possible deal is stored as "number | phone or nothing | work"; its amount is 0 while no price was named."""
+    number, phone, work = entry.detail.split(" | ", 2)
+    return int(number), phone, work
+
+
+def deal_entry(key, day, name, phone, work, amount, due, source, view, old=None):
+    """A new possible deal with the next free number, or with old the corrected values of one."""
+    name, work = (" ".join(text.replace("|", "/").split()) for text in (name, work))
+    if not 2 <= len(name) <= 120:
+        raise ValueError("اكتب اسم صاحب العرض.")
+    if not 2 <= len(work) <= 450:
+        raise ValueError("اكتب تفاصيل العرض، حتى 450 حرفًا.")
+    if phone and not parse_phone(phone):
+        raise ValueError("اكتب رقم الهاتف هكذا: 0501234567")
+    due = parse_due(due) if due else ""
+    if due and due < day and due != (old.due if old else ""):
+        raise ValueError("اختر تاريخ اليوم أو تاريخًا بعده.")
+    number = deal_parts(old)[0] if old else view["last_deal"] + 1
+    entry = Entry(key, day, "deal_edited" if old else "deal", name, amount, f"{number} | {parse_phone(phone) or ''} | {work}", due, source)
+    if old and (entry.name, entry.amount, entry.detail, entry.due) == (old.name, old.amount, old.detail, old.due):
+        raise ValueError("لم يتغير شيء في معلومات الصفقة.")
+    return entry
+
+
+def changes_text(changes):
+    return "، ".join(f"{label}: {new or 'بدون'}" + (f" (كان: {old})" if old else "") for label, old, new in changes)
+
+
 def free(job):
     """An order without a price: a repair, or the shop's own work. It never changes a balance."""
     return job.kind == "order" and not job.amount
@@ -155,8 +196,14 @@ def task_parts(entry):
 
 def former_customers(entries, normalize):
     """Normalized names of customers from before automatic customer messages; they get none."""
-    return {normalize(entry.name) for entry in entries if entry.day < CUSTOMER_MESSAGES_FROM and entry.kind in {
+    former = {normalize(entry.name) for entry in entries if entry.day < CUSTOMER_MESSAGES_FROM and entry.kind in {
         "opening", "customer", "debt", "receipt", "historical_receipt", "check", "job", "order"}}
+    seen = set()
+    for entry in entries:
+        if entry.kind == "edited" and normalize(entry.name) in former and normalize(edited_parts(entry)[1]) not in seen:
+            former.add(normalize(edited_parts(entry)[1]))  # the same customer, whose name was corrected
+        seen.add(normalize(entry.name))
+    return former
 
 
 def order_entries(key, day, name, amount, work, deposit, due, source, view, phone=""):
@@ -197,6 +244,16 @@ def sale_date_entry(key, day, sale, due, source):
     return Entry(key, day, "sale_date", sale.name, 0, f"{sale.key} | {sale.detail}", due, source)
 
 
+def sale_edit_entry(key, day, sale, name, work, amount, due, source):
+    """Corrects a quick sale that still waits for its money: every value as it is now."""
+    fixed = sale_entry(key, day, work, amount, LATER, name, source, parse_due(due) if due else "")
+    if due and due != sale.due and due < day:
+        raise ValueError("اختر موعد الدفع: اليوم أو بعده، أو اتركه فارغًا.")
+    if (fixed.name, fixed.detail, fixed.amount, fixed.due) == (sale.name, sale.detail, sale.amount, sale.due):
+        raise ValueError("لم يتغير شيء في معلومات البيع.")
+    return replace(fixed, kind="sale_edited", detail=f"{sale.key} | {fixed.detail}")
+
+
 def sale_paid_entry(key, day, sale, amount, method, source):
     """The money of a waiting quick sale arrived: from now on it is a sale of this day. Less than the price is a discount."""
     if amount > sale.amount:
@@ -217,7 +274,7 @@ def expense_entry(key, day, reason, amount, source, view, to_main=False):
     if not 2 <= len(reason) <= 300:
         raise ValueError("اكتب لماذا صُرف المبلغ باختصار.")
     if amount > view["cash"]:
-        raise ValueError(f"المسجّل في الصندوق {view['cash']:,} ₪ فقط. إذا كان الموجود فعلًا أكثر، يصحّح أحد المسؤولين المبلغ أولًا في صفحة المبيعات.")
+        raise ValueError(f"المسجّل في الصندوق {view['cash']:,} ₪ فقط. إذا كان الموجود فعلًا أكثر، يصحّح أحد المسؤولين المبلغ أولًا في صفحة الطلبات السريعة.")
     return Entry(key, day, "cash_main" if to_main else "cash_out", CASH, amount, reason, "", source)
 
 
@@ -342,6 +399,9 @@ def project(entries, normalize):
     phones = {}  # name key -> latest number, for customers and workers alike
     handlers = {}  # order key -> who follows the order until it is paid
     given = {}  # order key -> its stage when it was handed to that person
+    deals, last_deal = {}, 0  # number -> possible deal that waits for an answer; the highest number given so far
+    editors = {}  # key of an order or a quick sale -> the entry that edited it last
+    edits = {}  # key of the entry that edited an order -> (order key, [(what, before, now)])
     updates = {}  # order key -> day of the last change
     reasons = {}  # key of the entry that froze an order -> why
     frozen = {}  # order key -> the entry that froze it; any later stage brings it back to work
@@ -423,6 +483,28 @@ def project(entries, normalize):
                     if stage != statuses[job.key]:
                         statuses[job.key] = stage
                         history[job.key].append((stage, entry.day))
+        if entry.kind == "edited":
+            number, name, work = edited_parts(entry)
+            index = next((i for i, job in enumerate(jobs) if order_number(job) == number and normalize(job.name) == key
+                          and statuses[job.key] != CANCELLED), None)
+            if index is not None:
+                old = jobs[index]
+                touched = jobs[index] = replace(old, name=name, amount=entry.amount, detail=f"{number} | {work}", due=entry.due)
+                editors[old.key] = entry
+                edits[entry.key] = old.key, [change for change in (
+                    ("الزبون", old.name, name), ("الشغل", order_work(old), work),
+                    ("السعر", f"{old.amount:,} ₪", f"{entry.amount:,} ₪"), ("موعد التسليم", old.due, entry.due)) if change[1] != change[2]]
+                # What was paid stays paid; the balance follows the rest of the price, to the other customer too.
+                owed = dues[old.key]
+                dues[old.key] = max(0, entry.amount - (old.amount - owed))
+                if normalize(name) == key:
+                    balance = previous - owed + dues[old.key]
+                else:
+                    balance = max(0, previous - owed)
+                    known, other = balances.get(normalize(name), (name, 0))
+                    balances[normalize(name)] = known, other + dues[old.key]
+                    if key in promises and normalize(name) not in promises and not balance:
+                        promises[normalize(name)] = promises[key]
         if entry.kind == "note" and entry.key.endswith("+why") and WHY_FROZEN in entry.detail:
             reasons[entry.key.removesuffix("+why")] = entry.detail.partition(WHY_FROZEN)[2]
         if entry.kind in {"frozen", "unfrozen"}:
@@ -450,6 +532,26 @@ def project(entries, normalize):
         if entry.kind == "sale_date" and entry.detail.partition(" | ")[0] in unpaid:
             due_key = entry.detail.partition(" | ")[0]
             unpaid[due_key] = quick[due_key][0] = replace(unpaid[due_key], due=entry.due)
+        if entry.kind == "deal":
+            last_deal = max(last_deal, deal_parts(entry)[0])
+            deals[deal_parts(entry)[0]] = entry
+        if entry.kind == "deal_edited" and deal_parts(entry)[0] in deals:
+            number, old_deal = deal_parts(entry)[0], deals[deal_parts(entry)[0]]
+            editors[f"deal {number}"] = entry
+            edits[entry.key] = f"deal {number}", [change for change in (
+                ("الاسم", old_deal.name, entry.name), ("الهاتف", *(f"0{phone[4:]}" if phone else "" for phone in (deal_parts(old_deal)[1], deal_parts(entry)[1]))),
+                ("العرض", deal_parts(old_deal)[2], deal_parts(entry)[2]),
+                ("السعر", *(f"{amount:,} ₪" if amount else "" for amount in (old_deal.amount, entry.amount))), ("موعد المتابعة", old_deal.due, entry.due)) if change[1] != change[2]]
+            deals[number] = replace(entry, day=old_deal.day, source=old_deal.source)
+        if entry.kind in {"deal_approved", "deal_dropped"}:
+            deals.pop(deal_parts(entry)[0], None)
+        if entry.kind == "sale_edited" and entry.detail.partition(" | ")[0] in unpaid:
+            due_key, _, work = entry.detail.partition(" | ")
+            old, editors[due_key] = unpaid[due_key], entry
+            edits[entry.key] = due_key, [change for change in (
+                ("الزبون", old.name, entry.name), ("الشغل", old.detail, work), ("المبلغ", f"{old.amount:,} ₪", f"{entry.amount:,} ₪"),
+                ("موعد الدفع", old.due, entry.due)) if change[1] != change[2]]
+            unpaid[due_key] = quick[due_key][0] = replace(old, name=entry.name, detail=work, amount=entry.amount, due=entry.due)
         if entry.kind == "sale_paid":
             due_key, _, detail = entry.detail.partition(" | ")
             if due_key in unpaid:  # never counted twice
@@ -483,7 +585,7 @@ def project(entries, normalize):
         if entry.kind in {"opening", "adjustment", "customer", "debt", "receipt", "check", "job", "order"} or touched:
             balances[key] = (existing_name, balance)
             settle(key, balance)
-        notes = []
+        notes = [changes_text(edits[entry.key][1]) + "."] if entry.key in edits else []
         for job in jobs:
             if job.kind != "order" or not (job is touched or job.key in before and before[job.key] != dues[job.key]):
                 continue
@@ -504,7 +606,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, attendance=attendance, cash=counted + sum(moved.values()))
 
@@ -576,6 +678,12 @@ def describe(entry, result):
         return f"طلب رقم {detail.split(' | ')[0]} — {entry.name} — انتقل إلى {person} للمتابعة. الحالة: {stage}."
     if entry.kind == "reschedule":
         return f"طلب رقم {entry.detail.split(' | ')[0]} — {entry.name} — موعد التسليم الآن: {entry.due}."
+    if entry.kind == "edited":
+        return f"طلب رقم {edited_parts(entry)[0]} — {edited_parts(entry)[1]} — عُدّلت معلوماته.{note}"
+    if entry.kind == "stock_edited":
+        item, old_spec, spec, unit, category = entry.detail.split(" | ")
+        return (f"المخزون — {item}" + (f" ({old_spec})" if old_spec else "") + f": صار {entry.name}" + (f" ({spec})" if spec else "")
+                + f"، الوحدة: {unit}" + (f"، الفئة: {category}" if category else "") + ". الكمية لم تتغير.")
     if entry.kind == "stock":
         old, new, unit, spec = entry.detail.split(" | ", 3)
         label = entry.name + (f" ({spec})" if spec else "")
@@ -599,6 +707,17 @@ def describe(entry, result):
     if entry.kind == "sale_moved":
         _, person, work = entry.detail.split(" | ")
         return f"شغل سريع — {work} — {entry.name}: الآن عند {person}."
+    if entry.kind == "deal":
+        return (f"صفقة محتملة رقم {deal_parts(entry)[0]} — {entry.name}: {deal_parts(entry)[2]}" + (f" — {amount:,} ₪" if amount else " — بلا سعر بعد")
+                + (f" — المتابعة {entry.due}" if entry.due else "") + ". لم يُفتح طلب، ولم يتغير حساب أحد.")
+    if entry.kind == "deal_edited":
+        return f"صفقة محتملة رقم {deal_parts(entry)[0]} — {entry.name}: عُدّلت.{note}"
+    if entry.kind == "deal_approved":
+        return f"تمت الموافقة على الصفقة رقم {deal_parts(entry)[0]} — {entry.name}، وصارت طلبًا."
+    if entry.kind == "deal_dropped":
+        return f"صفقة محتملة رقم {deal_parts(entry)[0]} — {entry.name}: لم تتم، وخرجت من القائمة."
+    if entry.kind == "sale_edited":
+        return f"بيع سريع — {entry.name}: عُدّلت معلوماته.{note}"
     if entry.kind == "sale_date":
         return f"بيع سريع لم يُدفع بعد — {entry.detail.partition(' | ')[2]} — {entry.name}: موعد الدفع {entry.due}."
     if entry.kind == "sale_done":
@@ -776,6 +895,17 @@ class SheetLedger:
             self.values().batchUpdate(spreadsheetId=self.spreadsheet_id, body={
                 "valueInputOption": "RAW",
                 "data": [{"range": f"{INVENTORY_TAB}!D{row}", "values": [[quantity]]},
+                         {"range": f"{INVENTORY_TAB}!G{row}", "values": [[day]]}]}).execute()
+        except Exception as error:
+            raise LedgerUnavailable from error
+
+    def edit_stock(self, row, item, category, spec, unit, day):
+        """Correct how an item is written; its quantity stays."""
+        try:
+            self.values().batchUpdate(spreadsheetId=self.spreadsheet_id, body={
+                "valueInputOption": "RAW",
+                "data": [{"range": f"{INVENTORY_TAB}!A{row}:C{row}", "values": [[item, category, spec]]},
+                         {"range": f"{INVENTORY_TAB}!E{row}", "values": [[unit]]},
                          {"range": f"{INVENTORY_TAB}!G{row}", "values": [[day]]}]}).execute()
         except Exception as error:
             raise LedgerUnavailable from error

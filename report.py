@@ -3,10 +3,10 @@
 import re
 from datetime import date, timedelta
 
-from ledger import CASH, CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, stage_text, task_parts, why_frozen
+from ledger import deal_parts, same_order, changes_text, edited_parts, CASH, CANCELLED, DELIVERED, free, free_text, is_open, order_label, order_number, order_work, sales_total, stage_text, task_parts, why_frozen
 from orders import pending, work_lines
 
-SALES_REQUESTS = {"المبيعات", "مبيعات", "مبيعات اليوم", "مبيعات الشهر", "البيع اليومي", "البيع الشهري", "البيع السريع", "كم مبيعات اليوم", "كم مبيعات الشهر", "كم بعنا اليوم", "كم بعنا هذا الشهر"}
+SALES_REQUESTS = {"المبيعات", "الطلبات السريعة", "طلبات سريعة", "مبيعات", "مبيعات اليوم", "مبيعات الشهر", "البيع اليومي", "البيع الشهري", "البيع السريع", "كم مبيعات اليوم", "كم مبيعات الشهر", "كم بعنا اليوم", "كم بعنا هذا الشهر"}
 CASH_REQUESTS = {"الصندوق", "الصندوق الصغير", "صندوق", "كم في الصندوق", "كم بالصندوق", "رصيد الصندوق", "المصروفات", "مصروفات اليوم", "קופה קטנה", "קופה"}
 REPORT_REQUESTS = {"التقرير اليومي", "تقرير اليوم", "تقرير يومي", "التقرير"}
 EVENING_REQUESTS = {"ملخص اليوم", "انجازات اليوم", "شو انجزنا اليوم", "تحديثات اليوم"}
@@ -199,8 +199,8 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
         return [f"• {entry.name}: {entry.amount:,} ₪" for entry in saved if entry.kind == kind]
 
     # Who recorded the last step of each order: the order's text ends both kinds of row.
-    recorded = {(entry.name, entry.detail.split(" | ", 1 if entry.kind == "status" else 2)[-1]): person(entry.source)
-                for entry in saved if entry.kind in {"status", "handler"}}
+    recorded = [(entry.name, entry.detail.split(" | ", 1 if entry.kind == "status" else 2)[-1], person(entry.source))
+                for entry in saved if entry.kind in {"status", "handler"}]
     moved = []
     for job in view["jobs"]:
         stages = [stage for stage, day in view["history"][job.key] if day == now]
@@ -215,8 +215,9 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
             moved.append(label + ("خلص، بدون دفع" if free(job) else "مغلق: تم التسليم والدفع بالكامل" if job.kind == "order" else DELIVERED))
         else:
             moved.append(label + f"وصل إلى: {status[job.key]}")
-        if recorded.get((job.name, job.detail)):
-            moved[-1] += f" — سجّله {recorded[job.name, job.detail]}"
+        by = next((who for name, detail, who in reversed(recorded) if same_order(detail, job) and (order_number(job) or name == job.name)), "")
+        if by:
+            moved[-1] += f" — سجّله {by}"
 
     for entry in saved:
         if entry.kind == "task_done":
@@ -237,6 +238,17 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind in {"promise", "sale_date"}]
     updates += [f"• {entry.name}: موعد التسليم {entry.due}" for entry in saved if entry.kind == "reschedule"]
     updates += [f"• {entry.name}: طلب {entry.detail.split(' | ')[0]} " + ("جُمّد" if entry.kind == "frozen" else "رجع إلى العمل") for entry in saved if entry.kind in {"frozen", "unfrozen"}]
+    updates += [f"• طلب {edited_parts(entry)[0]} — {edited_parts(entry)[1]}: عُدّل — {short(changes_text(view['edits'][entry.key][1]))}"
+                for entry in saved if entry.kind == "edited" and entry.key in view["edits"]]
+    updates += [f"• {entry.name}: عُدّل بيع سريع — {short(changes_text(view['edits'][entry.key][1]))}"
+                for entry in saved if entry.kind == "sale_edited" and entry.key in view["edits"]]
+    updates += [f"• {entry.name}: " + {"deal": "صفقة محتملة جديدة", "deal_edited": "عُدّلت صفقة محتملة", "deal_approved": "تمت الموافقة على الصفقة، وصارت طلبًا",
+                                      "deal_dropped": "صفقة محتملة لم تتم"}[entry.kind] + f" — {short(deal_parts(entry)[2])}"
+                for entry in saved if entry.kind in {"deal", "deal_edited", "deal_approved", "deal_dropped"}]
+    for entry in saved:
+        if entry.kind == "stock":
+            before, after, unit, spec = entry.detail.split(" | ", 3)
+            updates.append(f"• المخزون — {entry.name}{f' ({spec})' if spec else ''}: " + (f"كان {before}، والآن {after} {unit}" if before else f"صنف جديد، {after} {unit}"))
     updates += [f"• {entry.name}: زبون جديد" for entry in saved if entry.kind == "customer"]
     updates += [f"• شغل {task_parts(entry)[0]}: {short(task_parts(entry)[1])} (أُضيف إلى القائمة)"
                 for entry in saved if entry.kind == "task"]
