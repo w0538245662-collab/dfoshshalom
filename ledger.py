@@ -399,6 +399,7 @@ def project(entries, normalize):
     phones = {}  # name key -> latest number, for customers and workers alike
     handlers = {}  # order key -> who follows the order until it is paid
     given = {}  # order key -> its stage when it was handed to that person
+    deal_holders = {}  # number -> the manager who follows that possible deal
     deals, last_deal = {}, 0  # number -> possible deal that waits for an answer; the highest number given so far
     editors = {}  # key of an order or a quick sale -> the entry that edited it last
     edits = {}  # key of the entry that edited an order -> (order key, [(what, before, now)])
@@ -543,6 +544,9 @@ def project(entries, normalize):
                 ("العرض", deal_parts(old_deal)[2], deal_parts(entry)[2]),
                 ("السعر", *(f"{amount:,} ₪" if amount else "" for amount in (old_deal.amount, entry.amount))), ("موعد المتابعة", old_deal.due, entry.due)) if change[1] != change[2]]
             deals[number] = replace(entry, day=old_deal.day, source=old_deal.source)
+        if entry.kind == "deal_holder":
+            number, _, person = entry.detail.partition(" | ")
+            deal_holders[int(number)] = person
         if entry.kind in {"deal_approved", "deal_dropped"}:
             deals.pop(deal_parts(entry)[0], None)
         if entry.kind == "sale_edited" and entry.detail.partition(" | ")[0] in unpaid:
@@ -606,7 +610,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, deal_holders=deal_holders, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, attendance=attendance, cash=counted + sum(moved.values()))
 
@@ -712,6 +716,8 @@ def describe(entry, result):
                 + (f" — المتابعة {entry.due}" if entry.due else "") + ". لم يُفتح طلب، ولم يتغير حساب أحد.")
     if entry.kind == "deal_edited":
         return f"صفقة محتملة رقم {deal_parts(entry)[0]} — {entry.name}: عُدّلت.{note}"
+    if entry.kind == "deal_holder":
+        return "صفقة محتملة رقم {} — {}: المسؤول عنها الآن {}.".format(entry.detail.partition(" | ")[0], entry.name, entry.detail.partition(" | ")[2])
     if entry.kind == "deal_approved":
         return f"تمت الموافقة على الصفقة رقم {deal_parts(entry)[0]} — {entry.name}، وصارت طلبًا."
     if entry.kind == "deal_dropped":

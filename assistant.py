@@ -11,7 +11,7 @@ from datetime import date
 from functools import lru_cache
 
 from ledger import (deal_entry, deal_parts, free, order_work, JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, away_text, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
-from orders import (ALLOWED_SENDERS, approve_entries, edit_entries, freeze_entries, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
+from orders import (ALLOWED_SENDERS, approve_entries, deal_holder, hand_deal, edit_entries, freeze_entries, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
 MODEL = "claude-opus-5-6"
@@ -24,7 +24,7 @@ KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "stock_edited": "تعديل اسم صنف في المخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
     "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "frozen": "تجميد طلب", "unfrozen": "إرجاع طلب مجمّد إلى العمل", "reschedule": "موعد تسليم جديد", "edited": "تعديل طلب (رقم | الزبون الآن | الشغل الآن؛ والمبلغ والتاريخ هما السعر والموعد بعد التعديل)",
-    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "deal": "صفقة محتملة (رقم | هاتف | العرض)", "deal_edited": "تعديل صفقة محتملة", "deal_approved": "موافقة على صفقة محتملة", "deal_dropped": "صفقة محتملة لم تتم", "sale_edited": "تعديل بيع سريع لم يُدفع بعد", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
+    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "deal": "صفقة محتملة (رقم | هاتف | العرض)", "deal_edited": "تعديل صفقة محتملة", "deal_holder": "المسؤول عن صفقة محتملة (رقم | الاسم)", "deal_approved": "موافقة على صفقة محتملة", "deal_dropped": "صفقة محتملة لم تتم", "sale_edited": "تعديل بيع سريع لم يُدفع بعد", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -48,7 +48,7 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - كل طلب جديد يبدأ عند المصمم، والنظام يرسل له التفاصيل وحده، ويرسل للزبون الجديد مع أول طلب ترحيبًا بأن العمل بدأ إذا كان رقمه مسجّلًا، فلا ترسل ذلك بنفسك. عند «جاهز» يرسل النظام للزبون أن طلبه جاهز والمبلغ المتفق عليه. الزبائن المسجّلون قبل 27/12/2026 لا تصلهم رسائل تلقائية. احفظ رقم هاتف الزبون بـ save_phone إن ذُكر، قبل تغيير الحالة.
 - مراحل الطلب: تصميم (عند المصمم)، ثم طباعة، أو تحضير إذا كان الشغل قارمة أو يحتاج تجهيزًا، ثم تركيب (بانتظار التركيب عند الزبون)، ثم تم التسليم (ومنه تم التركيب). «تنفيذ» عند العمال بدون تحديد طباعة أو تحضير. «جاهز» فقط لشغل يستلمه الزبون بنفسه. الطلب يُغلق وحده عندما يُسلَّم ويُدفع كاملًا. «ملغي» فقط عند طلب الإلغاء صراحة. إيقاف الشغل مؤقتًا على طلب ليس إلغاء ولا مرحلة: freeze_order، ويبقى حساب الزبون كما هو، وبه أيضًا يرجع الطلب إلى العمل. اكتب السبب إن ذُكر، ولا تؤخر التجميد للسؤال عنه. النظام يخبر من عنده الطلب وحده.
 - كل طلب يتابعه شخص حتى يُدفع كل المبلغ. لتحويله إلى شخص آخر transfer_order، ولتغيير موعد التسليم set_delivery_date. «الطلب مغلق» تعني أنه سُلّم ودُفع كاملًا: سجّل الباقي كمقبوض عليه ثم «تم التسليم». وإذا دفع الزبون كل الباقي وكان الطلب بعد مرحلة التصميم فسجّل المقبوض ثم «تم التسليم» أيضًا.
-- صفقة محتملة: عرض أو استفسار لم يُتفق عليه بعد، مثل «فلان سأل عن قارمة» أو «سجّل عرضًا لفلان». سجّله بـ save_deal، ولا تفتح له طلبًا ولا زبونًا ولا دينًا، ولا تسأل عن السعر إن لم يُذكر. عندما يقول المسؤول إن الصفقة تمت أو وافق عليها: approve_deal، فتصير طلبًا في التصميم؛ والسعر المتفق عليه لازم. إذا لم تتم: drop_deal. تعديل صفقة يكون من صفحة «صفقات محتملة» في الموقع.
+- صفقة محتملة: عرض أو استفسار لم يُتفق عليه بعد، مثل «فلان سأل عن قارمة» أو «سجّل عرضًا لفلان». سجّله بـ save_deal، ولا تفتح له طلبًا ولا زبونًا ولا دينًا، ولا تسأل عن السعر إن لم يُذكر. عندما يقول المسؤول إن الصفقة تمت أو وافق عليها: approve_deal، فتصير طلبًا في التصميم؛ والسعر المتفق عليه لازم. إذا لم تتم: drop_deal. لجعلها في مسؤولية أحد المسؤولين حتى يتابعها ويوافق عليها: assign_deal، وتصل إليه رسالة. تعديل صفقة يكون من صفحة «صفقات محتملة» في الموقع.
 - لتصحيح معلومات طلب موجود (اسم الزبون أو الهاتف أو تفاصيل الشغل أو السعر) edit_order، ولا تفتح طلبًا جديدًا ولا تعدّل الرصيد: حساب الزبون يتغير وحده مع السعر. إذا قيل «أضف كذا» فاكتب التفاصيل كاملة: القديمة مع الإضافة.
 - إذا كانت الدفعة عن طلب محدد فضع رقمه في order_number، وطريقة الدفع إن ذُكرت (نقدا، تحويل بنكي) في detail. إذا كان على الزبون أكثر من طلب غير مدفوع ولم يتضح أيها المقصود فاسأل.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
@@ -132,6 +132,8 @@ TOOLS = [
         "deposit": {"type": "integer", "description": "العربون المقبوض الآن، أو 0"},
         "due": {**TEXT, "description": "موعد التسليم YYYY-MM-DD، أو نص فارغ"},
     }),
+    tool("assign_deal", "يجعل صفقة محتملة في مسؤولية أحد المسؤولين، ليتابعها ويوافق عليها. تصل إليه رسالة.", {
+        "number": {"type": "integer", "description": "رقم الصفقة"}, "person": {**TEXT, "description": "اسم المسؤول"}}),
     tool("drop_deal", "يُخرج من القائمة صفقة محتملة لم تتم.", {"number": {"type": "integer", "description": "رقم الصفقة"}}),
     tool("open_free_order", "يفتح بطاقة طلب بلا سعر: تصليح لزبون، أو شغل للمطبعة نفسها. لا يغيّر أي رصيد.", {
         "name": {**TEXT, "description": "اسم الزبون الكامل كما هو مسجّل، أو «المطبعة» لشغل المطبعة نفسها"},
@@ -487,9 +489,19 @@ class Session:
         view, key = project(self.ledger.read(), self.normalize), self.key("approve", number)
         if key not in view["results"]:
             deal = self.deal(view, number)
-            self.ledger.append(*approve_entries(deal, view, price or deal.amount, deposit, self.due_date(due), key, self.day, self.sender, self.normalize, self.match))
+            self.ledger.append(*approve_entries(deal, view, price or deal.amount, deposit, self.due_date(due), key, self.day, self.sender, self.normalize, self.match,
+                                                deal_holder(number, view, designer_names(self.ledger.workers(), self.normalize), self.normalize)))
             view = project(self.ledger.read(), self.normalize)
         return self.saved_rows(view, key, key + "+deposit")
+
+    def assign_deal(self, number, person):
+        view = project(self.ledger.read(), self.normalize)
+        person = self.person(view, person)
+        key = self.key("assign", number, person)
+        if key in view["results"]:
+            return self.saved_rows(view, key)
+        staff = staff_phones(view, designer_names(self.ledger.workers(), self.normalize), self.normalize)
+        return self.write(hand_deal(self.deal(view, number), person, staff[person], view, key, self.day, self.sender, self.normalize))
 
     def drop_deal(self, number):
         view, key = project(self.ledger.read(), self.normalize), self.key("drop", number)
@@ -739,7 +751,7 @@ class Session:
 
     def run(self, block):
         handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "collect_sale": self.collect_sale, "update_quick_job": self.update_quick_job, "record_expense": self.record_expense, "set_balance": self.set_balance,
-                    "set_job_status": self.set_job_status, "transfer_order": self.transfer_order, "freeze_order": self.freeze_order, "edit_order": self.edit_order, "save_deal": self.save_deal, "approve_deal": self.approve_deal, "drop_deal": self.drop_deal,
+                    "set_job_status": self.set_job_status, "transfer_order": self.transfer_order, "freeze_order": self.freeze_order, "edit_order": self.edit_order, "save_deal": self.save_deal, "approve_deal": self.approve_deal, "drop_deal": self.drop_deal, "assign_deal": self.assign_deal,
                     "set_delivery_date": self.set_delivery_date, "open_order": self.open_order, "open_free_order": self.open_free_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
                     "update_stock": self.update_stock,
@@ -785,8 +797,8 @@ def snapshot(ledger, entries, view, now, payables):
         collection_list(view, now.date().isoformat()),
         "المنيو — الصنف | الوحدة | السعر | التوصيل | خيارات التوصيل | التركيب:\n" + table(ledger.menu()),
         "المخزون:\n" + table(ledger.inventory()),
-        "صفقات محتملة (لم يُتفق عليها، وليست طلبات ولا ديونًا) — رقم | الاسم | العرض | السعر | الهاتف | موعد المتابعة:\n" + table(
-            (number, deal.name, deal_parts(deal)[2], deal.amount or "بلا سعر", deal_parts(deal)[1], deal.due) for number, deal in view["deals"].items()),
+        "صفقات محتملة (لم يُتفق عليها، وليست طلبات ولا ديونًا) — رقم | الاسم | العرض | السعر | الهاتف | موعد المتابعة | المسؤول عنها:\n" + table(
+            (number, deal.name, deal_parts(deal)[2], deal.amount or "بلا سعر", deal_parts(deal)[1], deal.due, view["deal_holders"].get(number, "بلا مسؤول")) for number, deal in view["deals"].items()),
         "العمال والرواتب:\n" + table(ledger.payroll()),
         "الأرصدة البنكية:\n" + table(ledger.bank()),
         "الدفعات المستحقة على المطبعة للموردين:\n" + payables,

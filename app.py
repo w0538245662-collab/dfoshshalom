@@ -22,7 +22,7 @@ from assistant import AssistantUnavailable, claude_client, respond
 from ledger import (deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
-                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, edit_entries, approve_entries, can_approve, find_order, is_order_command, is_task_command,
+                    daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, edit_entries, approve_entries, can_approve, deal_holder, hand_deal, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
                     WORK_REQUESTS, task_reply, work_lines)
 from report import (CASH_REQUESTS, EVENING_REQUESTS, PAGE_HEADER, PAGE_WIDTHS, REPORT_REQUESTS, SALES_REQUESTS, daily_report, evening_report,
@@ -89,6 +89,7 @@ LEDGER_HELP = (
 )
 
 
+@lru_cache(maxsize=20000)  # every page compares the same names again
 def normalize_name(text):
     text = unicodedata.normalize("NFKC", text).casefold()
     text = text.translate(str.maketrans("أإآى", "اااي")).replace("ـ", "")
@@ -614,7 +615,7 @@ def send_notices(event_key, api_key, account_id, ask=True):
     ledger = sheet_ledger(spreadsheet_id)
     entries = ledger.read()
     saved = [entry for entry in entries if entry.key == event_key or entry.key.startswith(event_key + "-")]
-    if not any(entry.kind in {"order", "status", "receipt", "handler", "sale_moved", "sale_done", "frozen", "unfrozen", "edited"} for entry in saved):
+    if not any(entry.kind in {"order", "status", "receipt", "handler", "sale_moved", "sale_done", "frozen", "unfrozen", "edited", "deal_holder"} for entry in saved):
         return []
     designers = designer_names(ledger.workers(), normalize_name)
     view = project(entries, normalize_name)
@@ -746,6 +747,7 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
     site.spelled = {entry.detail: entry.name for entry in entries if entry.kind == "phone" and normalize_name(entry.name) == names.get(entry.detail)}
     site.crew = is_crew(phone, view, designers, normalize_name)
     site.approver = can_approve(phone)
+    site.managers = [(name, site.spelled.get(number, name)) for number, name in names.items() if number in ALLOWED_SENDERS]
     return site
 
 
@@ -897,24 +899,35 @@ def site_deal(site, form, event_key, phone):
         text = re.sub(r"[,٬ ]", "", form.get(field, ""))
         return 0 if text in {"", "0"} else parse_amount(text)
 
+    def person(name):
+        found = next((number for number, known in site.staff.items() if known == name), None)
+        if not found:
+            raise ValueError("اختر المسؤول من القائمة.")
+        return site.spelled.get(found, name), found
+
     if event_key not in site.view["results"]:
-        chosen = form.get("edit") or form.get("approve") or form.get("drop")
+        chosen = form.get("edit") or form.get("approve") or form.get("drop") or form.get("hand")
         deal = site.view["deals"].get(int(chosen)) if re.fullmatch(r"\d{1,6}", chosen or "") else None
         if chosen and deal is None:
             raise ValueError("هذه الصفقة ليست في القائمة الآن.")
         if chosen and form.get("seen") != board.stamp(deal):
             raise ValueError("تغيّرت الصفقة بعد أن فتحت الصفحة، ولم يُحفظ شيء. هذه معلوماتها الآن.")
         if form.get("approve"):
-            rows = approve_entries(deal, site.view, money("price"), money("deposit"), form.get("until", ""), event_key, site.today, phone, normalize_name, name_matches)
+            rows = approve_entries(deal, site.view, money("price"), money("deposit"), form.get("until", ""), event_key, site.today, phone, normalize_name, name_matches,
+                                   phone if site.is_me(site.view["deal_holders"].get(int(chosen), "")) else None)
+        elif form.get("hand"):
+            rows = [hand_deal(deal, *person(form.get("person")), site.view, event_key, site.today, phone, normalize_name)]
         elif form.get("drop"):
             rows = [Entry(event_key, site.today, "deal_dropped", deal.name, 0, deal.detail, "", phone)]
         else:
             rows = [deal_entry(event_key, site.today, form.get("name", ""), form.get("phone", ""), form.get("work", ""), money("price"),
                                form.get("due", ""), phone, site.view, deal)]
+            if not deal and form.get("person"):
+                rows.append(hand_deal(rows[0], *person(form["person"]), site.view, event_key + "-who", site.today, phone, normalize_name))
         ledger.append(*rows)
     entries = ledger.read()
     view = project(entries, normalize_name)
-    return " ".join(describe(entry, view["results"][entry.key]) for entry in entries if entry.key in {event_key, event_key + "+deposit"})
+    return " ".join(describe(entry, view["results"][entry.key]) for entry in entries if entry.key in {event_key, event_key + "+deposit", event_key + "-who"})
 
 
 def site_stock(site, form, event_key, phone):
@@ -1605,7 +1618,7 @@ class Handler(BaseHTTPRequestHandler):
             site.nonce, site.flash = secrets.token_urlsafe(16), (False, text)
             self.site_page(site.new_page(form) if page == "new" else site.sales_page(0, form), site.nonce)
             return
-        if not saved and page == "deals" and site and site.manager and not {"edit", "approve", "drop"} & form.keys():
+        if not saved and page == "deals" and site and site.manager and not {"edit", "approve", "drop", "hand"} & form.keys():
             site.nonce, site.flash = secrets.token_urlsafe(16), (False, text)
             self.site_page(site.deals_page(form), site.nonce)
             return

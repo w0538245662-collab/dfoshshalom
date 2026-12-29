@@ -99,15 +99,30 @@ def find_staff(person, staff):
     return next(name for name, phone in staff.items() if phone in phones) if len(phones) == 1 else None
 
 
-def can_approve(phone):
-    """Who turns a possible deal into an order: the managers, except the one who runs the workers."""
-    return phone in ALLOWED_SENDERS and phone != PRODUCTION_PHONE
+def can_approve(phone, holder=None):
+    """Who turns a possible deal into an order: the managers, except the one who runs the workers unless it was handed to them."""
+    return phone in ALLOWED_SENDERS and (phone != PRODUCTION_PHONE or phone == holder)
 
 
-def approve_entries(deal, view, price, deposit, due, key, day, sender, normalize, match):
+def deal_holder(number, view, designers, normalize):
+    """The phone of the manager who follows this possible deal, if it was handed to anyone."""
+    return staff_phones(view, designers, normalize).get(normalize(view["deal_holders"].get(number, "")))
+
+
+def hand_deal(deal, person, phone, view, key, day, sender, normalize):
+    """The row that makes one of the managers responsible for a possible deal."""
+    number = deal_parts(deal)[0]
+    if phone not in ALLOWED_SENDERS:
+        raise ValueError("الصفقة المحتملة تُحوَّل إلى أحد المسؤولين فقط.")
+    if normalize(view["deal_holders"].get(number, "")) == normalize(person):
+        raise ValueError(f"الصفقة عند {person} الآن.")
+    return Entry(key, day, "deal_holder", deal.name, 0, f"{number} | {person}", "", sender)
+
+
+def approve_entries(deal, view, price, deposit, due, key, day, sender, normalize, match, holder=None):
     """The rows that open the order of an approved deal and close the deal, written together."""
-    if not can_approve(sender):
-        raise ValueError("الموافقة على صفقة محتملة عند سالم وإدارة المطبعة والمصمم.")
+    if not can_approve(sender, holder):
+        raise ValueError("الموافقة على صفقة محتملة عند سالم وإدارة المطبعة والمصمم، أو عند المسؤول عنها.")
     if price < 1:
         raise ValueError("اكتب السعر المتفق عليه، حتى يُفتح الطلب.")
     _, phone, work = deal_parts(deal)
@@ -276,6 +291,15 @@ def daily_tasks(view, designers, today, normalize):
             f"حدّث كل طلب اليوم: ماذا أنجزت، ومتى ينتهي؟ أمثلة على الطلب {number}:\n{help_text}\n"
             f"تحويله إلى شخص آخر: طلب {number} متابعة ثم الاسم\nأو من الموقع: اكتب «الموقع» ليصلك الرابط",
             *([quick[phone]] if phone in quick else [])))[:4000]
+    held = {}
+    for number, deal in view["deals"].items():
+        phone = staff.get(normalize(view["deal_holders"].get(number, "")))
+        if phone in ALLOWED_SENDERS:
+            late = " (اليوم)" if deal.due == today else " (فات الموعد)" if deal.due and deal.due < today else ""
+            held.setdefault(phone, []).append(f"• {deal.name}: {deal_parts(deal)[2]}" + (f" — المتابعة {deal.due}{late}" if deal.due else ""))
+    for phone, lines in held.items():
+        text = f"صفقات محتملة عندك للمتابعة ({len(lines)}):\n" + "\n".join(lines[:10]) + "\nالموافقة عليها أو إخراجها: من الموقع، صفحة «صفقات محتملة»."
+        messages[phone] = (messages[phone][:4000 - len(text) - 2] + "\n\n" if phone in messages else "صباح الخير. ") + text
     return messages
 
 
@@ -565,6 +589,18 @@ def notices(entries, view, designers, normalize, known=None, former=frozenset())
                     + ("\nعند استلام المبلغ سجّله من الموقع، في صفحة الطلبات السريعة." if done else
                        "\nعند الانتهاء، أو لتحويله إلى شخص آخر: افتح الموقع. اكتب «الموقع» ليصلك الرابط."))
             result.append((entry, phone, text, "المسؤول " + next((name for name, number in staff.items() if number == phone), person)))
+        if entry.kind == "deal_holder":
+            number, _, person = entry.detail.partition(" | ")
+            deal, phone = view["deals"].get(int(number)), staff.get(normalize(person))
+            if deal is None or view["deal_holders"].get(int(number)) != person or phone == entry.source:
+                continue
+            by = next((name for name, known_phone in staff.items() if known_phone == entry.source), "")
+            called = deal_parts(deal)[1]
+            result.append((entry, phone, "مطبعة السلام — صفقة محتملة صارت في مسؤوليتك" + (f"\nمن: {by}" if by else "")
+                           + f"\nالاسم: {deal.name}" + (f"\nالهاتف: 0{called[4:]}" if called else "") + f"\nالعرض: {deal_parts(deal)[2]}"
+                           + (f"\nالسعر: {deal.amount:,} ₪" if deal.amount else "\nبلا سعر بعد") + (f"\nموعد المتابعة: {deal.due}" if deal.due else "")
+                           + "\nتابعها مع صاحبها. إذا تم الاتفاق فوافق عليها من الموقع، صفحة «صفقات محتملة»، فتنتقل إلى التصميم. اكتب «الموقع» ليصلك الرابط.",
+                           f"المسؤول {person}"))
         if entry.kind in {"frozen", "unfrozen"}:
             job = next((job for job in view["jobs"] if job.kind == "order" and job.detail == entry.detail
                         and normalize(job.name) == normalize(entry.name)), None)
