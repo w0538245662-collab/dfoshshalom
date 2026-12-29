@@ -1,8 +1,10 @@
 name: Daily report
-# Wakes the service each morning. The service itself decides whether today's report is still due,
-# so the extra runs (GitHub may start late, and the clock changes in summer) never send twice.
+# Wakes the service each morning. The first run starts early because GitHub may start late, then waits: it wakes the
+# service at 7:55 in Israel (summer and winter), so that reminders and the report go out at 8:00 sharp.
+# The service itself decides whether today's report is still due, so the later runs never send twice.
 on:
   schedule:
+    - cron: "35 3 * * *"
     - cron: "10 5 * * *"
     - cron: "10 6 * * *"
     - cron: "10 7 * * *"
@@ -11,6 +13,13 @@ permissions: {}
 jobs:
   report:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 180
     steps:
+      - run: |
+          wait=$(( $(TZ=Asia/Jerusalem date -d 07:55 +%s) - $(date +%s) ))
+          if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
+      - run: curl --silent --show-error --max-time 120 --retry 3 --retry-delay 10 --retry-all-errors -o /dev/null https://dfoshshalom.onrender.com/
+      - run: |
+          wait=$(( $(TZ=Asia/Jerusalem date -d 08:00 +%s) + 5 - $(date +%s) ))
+          if [ "$wait" -gt 0 ]; then sleep "$wait"; fi
       - run: curl --fail --silent --show-error --max-time 120 --retry 12 --retry-delay 30 --retry-all-errors -X POST https://dfoshshalom.onrender.com/daily
