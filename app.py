@@ -580,6 +580,31 @@ def designer_answer(message, event_key, sender):
     return designer_reply(query, view, normalize_name)
 
 
+def own_design(message, event_key, sender):
+    """A manager who is also the designer says a design is ready: the order goes on to the workers.
+    None for anyone or anything else, so that "ready" at a later stage still means ready for the customer."""
+    text, spreadsheet_id = message.get("text"), os.environ.get("PRINT_LEDGER_SHEET_ID")
+    if message.get("type") != "text" or not isinstance(text, str) or len(text) > 200 or not spreadsheet_id or text.strip().endswith(("؟", "?")):
+        return None
+    query = normalize_name(text)
+    found = DESIGN_DONE.fullmatch(query)
+    if not found:
+        return None
+    ledger = sheet_ledger(spreadsheet_id)
+    entries = ledger.read()
+    view, number = project(entries, normalize_name), found[1] or found[2]
+    if sender not in {view["phones"].get(normalize_name(name)) for name in designer_names(ledger.workers(), normalize_name)}:
+        return None
+    if event_key in view["results"]:  # the same message again
+        if not any(entry.key == event_key and entry.kind == "status" and entry.detail.startswith("تنفيذ | ") for entry in entries):
+            return None
+    elif not any(view["statuses"][job.key] == "تصميم" and job.key not in view["frozen"] and (not number or order_number(job) == int(number))
+                 for job in view["jobs"] if order_number(job)):
+        return None
+    today = datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    return design_done(query, ledger, view, event_key, sender, today, normalize_name)
+
+
 def send_notices(event_key, api_key, account_id, ask=True):
     """Tell the designer or the customer about what this message saved; return lines for the sender."""
     spreadsheet_id = os.environ.get("PRINT_LEDGER_SHEET_ID")
@@ -660,7 +685,7 @@ def linked_phones(entries, workers, crew=True):
     view, designers = project(entries, normalize_name), designer_names(workers, normalize_name)
     phones = (set(staff_phones(view, designers, normalize_name).values()) if crew else
               {view["phones"].get(normalize_name(name)) for name in designers})
-    return sorted(phones - {None} - ALLOWED_SENDERS)
+    return sorted(phones - {None} - set(EVENING_PHONES))  # a designer who is also a manager keeps the link they have
 
 
 def person_name(source, staff):
@@ -676,7 +701,7 @@ def site_link(phone):
     if phone in ALLOWED_SENDERS:
         return (f"موقع متابعة الطلبات:\n{base}/site/{board.short_code(secret)}\n"
                 "يفتح مباشرة في أي متصفح، من الهاتف أو الكمبيوتر. اختر اسمك أول مرة فقط.\n"
-                "الرابط لكم أنتم الثلاثة فقط، فمن يفتحه يرى كل بيانات المطبعة.")
+                "الرابط للمسؤولين فقط، فمن يفتحه يرى كل بيانات المطبعة.")
     return (f"موقع متابعة الطلبات:\n{base}/site/{board.short_code(secret, phone)}\n"
             "هذا رابطك الدائم: يفتح مباشرة في أي متصفح، من الهاتف أو الكمبيوتر.\n"
             "لا ترسله لأحد، فمن يفتحه يدخل باسمك.")
@@ -786,7 +811,7 @@ def site_chat(site, form, event_key, phone):
         return "أنت في الموقع الآن.", False
     if not site.manager:
         return designer_answer(message, event_key, phone) or f"لم أفهم. اكتب مثلًا: طلب 5 {'خلص' if site.crew else 'جاهز'}", False
-    reply = quick_reply(message, event_key, phone) or assistant_reply(message, event_key, phone)
+    reply = own_design(message, event_key, phone) or quick_reply(message, event_key, phone) or assistant_reply(message, event_key, phone)
     if reply is None:
         reply, balances = ledger_reply(message, event_key, phone)
         reply = reply or debt_answer(message, balances)
@@ -1623,7 +1648,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             reply = (site_link(sender) if message.get("type") == "text" and isinstance(message.get("text"), str)
                      and normalize_name(message["text"]) in SITE_REQUESTS else None)
-            reply = (reply or quick_reply(message, event_key, sender)
+            reply = (reply or own_design(message, event_key, sender) or quick_reply(message, event_key, sender)
                      or assistant_reply(message, event_key, sender))
             if reply is None:
                 reply, balances = ledger_reply(message, event_key, sender)
