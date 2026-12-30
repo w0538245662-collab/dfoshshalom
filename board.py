@@ -350,6 +350,17 @@ class Site:
             '<label>تفاصيل السبب، إن أردت<input name="why" maxlength="200"></label>'
             f'<button class="plain" name="freeze" value="1" data-confirm="تجميد طلب {number}؟ يتوقف الشغل عليه حتى ترجعه، ويبقى حساب الزبون كما هو.">تجميد طلب {number}</button></div>'))
 
+    def drop(self, job, back="1"):
+        """Take an order out of the lists: a cancellation, which stays in the log. Only for managers."""
+        if not self.manager or not order_number(job) or not is_open(job, self.view):
+            return ""
+        number, due = order_number(job), self.view["dues"].get(job.key, 0)
+        paid = 0 if free(job) else job.amount - due
+        ask = (f"حذف طلب {number}، {escape(job.name)}؟ يخرج من قائمة الطلبات ولا يمكن إرجاعه."
+               + (f" يُخصم الباقي {due:,} ₪ من حساب الزبون." if due else "") + (f" ما دفعه، {paid:,} ₪، يبقى مسجّلًا." if paid > 0 else ""))
+        return self.form(f"/site/order/{number}", f'<input type="hidden" name="back" value="{back}">'
+                         f'<button class="danger" name="cancel" value="1" data-confirm="{ask}">حذف الطلب {number}</button>')
+
     def why(self, job):
         """Why an order is frozen, as this person may read it."""
         reason = why_frozen(job, self.view)
@@ -559,7 +570,8 @@ class Site:
         if not number:
             return f'<div class="card">{inner}</div>'
         path, stage = f"/site/order/{number}", self.view["statuses"][job.key]
-        edit = f'<p class="edit"><a href="{path}?edit=1#edit">تعديل معلومات الطلب</a></p>' if self.manager else ""
+        edit = (f'<p class="edit"><a href="{path}?edit=1#edit">تعديل معلومات الطلب</a></p>'
+                f"<details><summary>حذف الطلب</summary>{self.drop(job, self.back)}</details>") if self.manager else ""
         if job.key in self.view["frozen"]:
             return (f'<div class="card"><a class="open" href="{path}">{inner}</a><div class="go">{self.freeze(job, self.back)}'
                     f'<a class="act" href="{path}">فتح</a></div>{edit}</div>')
@@ -866,6 +878,8 @@ class Site:
         hold = "" if frozen else self.freeze(job)
         if hold:
             parts.append(f'<div class="box"><h2>توقف الشغل مؤقتًا؟</h2>{hold}<p class="empty">الطلب المجمّد لا يُلغى، ولا تصل عنه تذكيرات. تصل رسالة إلى من عنده الطلب عند التجميد وعند الرجوع، ولا تصل إلى الزبون.</p></div>')
+        if self.drop(job):
+            parts.append(f'<div class="box"><h2>لا تريد هذا الطلب؟</h2>{self.drop(job)}<p class="empty">يخرج من القوائم، ويبقى مكتوبًا في السجل من حذفه ومتى. لا تصل رسالة إلى الزبون.</p></div>')
         notes = self.notes(job)
         if notes:
             parts.append('<div class="box"><h2>تفاصيل وملاحظات</h2><ul class="log">'
@@ -888,8 +902,6 @@ class Site:
         if self.manager:
             options = "".join(f"<option>{escape(name)}</option>" for name in STAGES if name != stage)
             parts.append(one("تصحيح المرحلة", f'<select name="stage" data-ready="{self.warning(job)}">{options}</select>', "تغيير"))
-            parts.append(self.form(path, '<button class="danger" name="cancel" value="1" data-confirm='
-                                   '"إلغاء الطلب نهائي، ويُخصم الباقي من حساب الزبون. هل تريد إلغاءه؟">إلغاء الطلب</button>'))
         return "<details><summary>تغيير موعد التسليم أو المرحلة</summary>" + "".join(
             f'<div class="box">{part}</div>' for part in parts) + "</details>" if parts else ""
 

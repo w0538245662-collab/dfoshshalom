@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 import board
 import assistant
-from assistant import AssistantUnavailable, claude_client, respond
+from assistant import AssistantUnavailable, NoCredit, claude_client, respond
 from ledger import (reminder_parts, deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
@@ -73,6 +73,8 @@ JOB_STATUS_UPDATE = re.compile(rf"شغل\s+(.+)\s+({STATUS_PATTERN})")
 # Questions the fixed replies answer without Claude. A bare name is left to the conversation.
 BALANCE_QUESTION = re.compile(r"(?:رصيد|كم|قديش|ديش|اجمالي|مجموع)\s+.+")
 # Fixed replies that mean "not understood"; Claude answers these messages instead.
+WAITING = "وصلت رسالتك وحُفظت، وستُنفَّذ لاحقًا. لم يُسجَّل شيء منها بعد. ما هو مستعجل سجّله في الموقع."
+no_credit = set()  # messages that found no Claude credit, until they are stored
 UNSURE = ("لم أجد", "وجدت أكثر", "حدّد اسم", "أرسل اسم", "يوجد اسم قريب", "لهذا الزبون", "سجل الد")
 LEDGER_HELP = (
     "للتسجيل، استخدم إحدى الصيغ:\n"
@@ -812,6 +814,8 @@ def site_order_change(site, job, form, event_key, phone):
         raise ValueError("لم يُحدَّد أي تغيير.")
     answer = order_reply if site.manager else designer_order
     reply = answer(normalize_name(f"طلب {number} {command}"), ledger, site.view, event_key, phone, site.today, normalize_name)
+    if form.get("cancel") and event_key in project(ledger.read(), normalize_name)["results"]:
+        return f"حُذف طلب {number}، {job.name}، من قائمة الطلبات." + ("" if free(job) else " ما بقي من ثمنه لم يعد على الزبون.")
     if form.get("stage") and event_key in project(ledger.read(), normalize_name)["results"]:
         return f"الطلب {number}، المرحلة الآن: {form['stage']}."
     return reply
@@ -829,7 +833,7 @@ def site_chat(site, form, event_key, phone):
     reply = own_design(message, event_key, phone) or quick_reply(message, event_key, phone) or assistant_reply(message, event_key, phone)
     if reply is None:
         reply, balances = ledger_reply(message, event_key, phone)
-        reply = reply or debt_answer(message, balances)
+        reply = keep_waiting(message, event_key, phone, reply or debt_answer(message, balances))
     if reply is None:
         raise ValueError("الرد غير متاح الآن. أعد الإرسال بعد دقيقة.")
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
@@ -1389,6 +1393,19 @@ def send_now(phone, key, text):
         return False
 
 
+def keep_waiting(message, event_key, sender, reply):
+    """Without credit, a message that the fixed replies cannot answer is stored to be carried out later by hand."""
+    if event_key not in no_credit or reply and not reply.startswith(UNSURE):
+        return reply
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    if not any(row[0] == event_key for row in ledger.chats()):
+        # Must succeed: otherwise the message is delivered again instead of being lost.
+        ledger.append_chat([event_key, f"{datetime.now(ZoneInfo('Asia/Jerusalem')):%Y-%m-%d %H:%M}", sender, message["text"], WAITING])
+    no_credit.discard(event_key)
+    remember(event_key, WAITING)
+    return WAITING
+
+
 def assistant_reply(message, event_key, sender):
     """Return Claude's reply, or None when the fixed replies should answer instead."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -1407,10 +1424,14 @@ def assistant_reply(message, event_key, sender):
     reply = next((row[4] for row in chats if row[0] == event_key), None)
     if reply is None:
         now = datetime.now(ZoneInfo("Asia/Jerusalem"))
-        history = [(row[3], row[4]) for row in chats if row[2] == sender]
+        # Claude never sees the waiting ones, or it would carry them out a second time.
+        history = [(row[3], row[4]) for row in chats if row[2] == sender and row[4] != WAITING]
         try:
             reply = respond(claude_client(api_key), ledger, text, event_key, sender, now,
                             history, payables_text(), normalize_name, name_matches, send_now)
+        except NoCredit:
+            no_credit.add(event_key)
+            return None
         except AssistantUnavailable:
             return None
         try:
@@ -1832,6 +1853,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if reply is None:
             reply = debt_answer(message, balances)
+        try:
+            reply = keep_waiting(message, event_key, sender, reply)
+        except LedgerUnavailable:
+            self.log_error("Print ledger unavailable")
+            self.send_error(503)
+            return
         if reply is None and assistant_enabled(message):
             # Claude is temporarily down: the 503 makes MessengerAgent deliver the message again.
             self.log_error("No answer yet, waiting for redelivery")

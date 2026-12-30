@@ -233,6 +233,15 @@ class AssistantUnavailable(Exception):
     pass
 
 
+class NoCredit(AssistantUnavailable):
+    """The credit or the key is finished: trying again in a minute does not help."""
+
+
+def out_of_credit(error):
+    status, text = getattr(error, "status_code", None), str(error).lower()
+    return status in {401, 402} or status == 400 and ("credit balance" in text or "usage limit" in text)
+
+
 @lru_cache(maxsize=1)
 def claude_client(api_key):
     import anthropic
@@ -872,7 +881,7 @@ def ask_claude(client, session, system, messages):
         except Exception as error:  # Any API or SDK failure falls back to the fixed replies.
             print(f"Claude request failed ({type(error).__name__}, "
                   f"status {getattr(error, 'status_code', 'none')})", file=sys.stderr, flush=True)
-            raise AssistantUnavailable from error
+            raise (NoCredit if out_of_credit(error) else AssistantUnavailable) from error
         if response.stop_reason == "end_turn":
             return "\n".join(block.text for block in response.content if block.type == "text").strip()
         if response.stop_reason != "tool_use":
