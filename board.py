@@ -10,11 +10,12 @@ import re
 import secrets
 import time
 from datetime import date, timedelta
+import html
 from html import escape
 from urllib.parse import quote
 
 from orders import without_money
-from ledger import reminder_parts, deal_parts, same_order, changes_text, CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, attended_hours, ABSENT, away_text, FOR_GOOD, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
+from ledger import design_parts, reminder_parts, deal_parts, same_order, changes_text, CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, attended_hours, ABSENT, away_text, FOR_GOOD, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -135,7 +136,33 @@ tfoot td{font-weight:700;border:0}
 .me-now{margin-top:28px;font-size:14px}
 """
 SCRIPT = """
+function upload(form,file,state,button){  // straight to the shop's Google Drive, then the form goes on with the file's id
+  var ask=new URLSearchParams({csrf:form.elements.csrf.value,name:file.name,size:file.size,kind:file.type||''});
+  var stay=function(e){e.preventDefault()},text=button.textContent;
+  button.disabled=true;state.textContent='جارٍ الرفع…';window.addEventListener('beforeunload',stay);
+  fetch('/site/upload',{method:'POST',body:ask}).then(function(r){return r.text().then(function(t){if(!r.ok)throw r.status===422?t:'';return t})}).then(function(url){
+    return new Promise(function(done,fail){
+      var x=new XMLHttpRequest();x.open('PUT',url);
+      x.upload.onprogress=function(p){if(p.lengthComputable)state.textContent='جارٍ الرفع: '+Math.floor(p.loaded*100/p.total)+'%. لا تغلق الصفحة.'};
+      x.onload=function(){try{if(x.status>201)throw 0;done(JSON.parse(x.responseText).id)}catch(e){fail('')}};
+      x.onerror=function(){fail('')};x.send(file);
+    });
+  }).then(function(id){
+    form.elements.design.value=id;state.textContent='تم رفع الملف. جارٍ الحفظ…';
+    window.removeEventListener('beforeunload',stay);button.disabled=false;form.requestSubmit(button);
+  }).catch(function(why){
+    window.removeEventListener('beforeunload',stay);button.disabled=false;button.textContent=text;
+    state.textContent=(typeof why==='string'&&why)||'لم يُرفع الملف. حاول مرة أخرى، أو احفظ الآن بدون ملف وارفعه لاحقًا.';
+  });
+}
+document.addEventListener('change',function(e){
+  if(e.target.matches('[data-design]')){e.target.form.elements.design.value='';e.target.form.querySelector('[data-state]').textContent=''}
+});
 document.addEventListener('submit',function(e){
+  var pick=e.target.querySelector('[data-design]');
+  if(pick&&pick.files[0]&&!e.target.elements.design.value&&pick.offsetParent){
+    e.preventDefault();upload(e.target,pick.files[0],e.target.querySelector('[data-state]'),e.submitter||e.target.querySelector('button'));return;
+  }
   var b=e.submitter,m=(b&&b.dataset.confirm)||'',s=e.target.querySelector('select[name=stage]');
   if(s&&s.value==='جاهز')m=s.dataset.ready;
   if(m&&!confirm(m)){e.preventDefault();return}
@@ -269,6 +296,7 @@ class Site:
         self.others = {}  # name of a worker without a registered number, by its normalized form
         self.sent_from = ""  # the same for the forms of a page that shows one part of the sales
         self.managers = []  # (name, how it is spelled) of those a possible deal can be handed to
+        self.uploads = False  # the shop's Google Drive is connected
         self.approver = False  # may turn a possible deal into an order
         self.crew = False  # a worker who makes and installs signs: only the orders handed to them, no new ones and no money
 
@@ -349,6 +377,33 @@ class Site:
             + "".join(f"<option>{reason}</option>" for reason in FREEZE_REASONS) + '<option value=" ">سبب آخر</option></select></label>'
             '<label>تفاصيل السبب، إن أردت<input name="why" maxlength="200"></label>'
             f'<button class="plain" name="freeze" value="1" data-confirm="تجميد طلب {number}؟ يتوقف الشغل عليه حتى ترجعه، ويبقى حساب الزبون كما هو.">تجميد طلب {number}</button></div>'))
+
+    def design_field(self, chosen="", required=False, extra=""):
+        """Choosing a design file. The script sends it to Google when the form is submitted, and only its id comes here."""
+        if not self.uploads:
+            return ""
+        name = chosen.split(" | ", 1)[-1] if " | " in chosen else ""
+        return (f'<div{extra}><label>ملف التصميم للطباعة{"" if required else "، إن وُجد"}<input type="file" data-design{" required" if required else ""}></label>'
+                f'<input type="hidden" name="design" value="{escape(chosen) if name else ""}">'
+                f'<p class="empty" data-state role="status">{f"الملف مرفوع: {escape(name)}" if name else ""}</p></div>')
+
+    def design_links(self, key):
+        """A button for the newest file; earlier ones are folded away, so nobody prints an old one by mistake."""
+        files = self.view["designs"].get(key, [])
+        def link(entry, text, style):
+            _, file, name = design_parts(entry)
+            return (f'<p><a class="{style}" href="https://drive.google.com/uc?export=download&amp;id={escape(file)}" target="_blank" rel="noopener noreferrer">{text}</a> '
+                    f'<bdi>{escape(name)}</bdi><br><span class="empty">رفعه {escape(self.person(entry.source))} في {day_text(entry.day)}</span></p>')
+        if not files:
+            return ""
+        older = "".join(link(entry, "تنزيل", "") for entry in files[1:])
+        return link(files[0], "تنزيل التصميم", "act") + (f"<details><summary>ملفات أقدم ({len(files) - 1})</summary>{older}</details>" if older else "")
+
+    def design_add(self, key, action, hidden="", unfolded=False):
+        field, before = self.design_field(required=True), self.view["designs"].get(key)
+        return "" if not field else (f'<details{" open" if unfolded and not before else ""}>'
+                                     f'<summary{"" if before else " class=act"}>{"رفع ملف أحدث" if before else "رفع ملف التصميم"}</summary>'
+                                     + self.form(action, hidden + field + "<button>رفع الملف</button>") + "</details>")
 
     def drop(self, job, back="1"):
         """Take an order out of the lists: a cancellation, which stays in the log. Only for managers."""
@@ -466,7 +521,7 @@ class Site:
                 f'<button class="danger" name="void" value="{escape(sale.key)}" data-confirm="إلغاء طلبية {escape(sale.name)} بمبلغ {sale.amount:,} ₪؟ الإلغاء نهائي، ولا يبقى عليه هذا المبلغ.">إلغاء الطلبية، {sale.amount:,} ₪</button>')) + "</details>" if (
                     owed and not self.crew and self.may_void(sale)) else ""
             cards += (f'<div class="card"><b>{escape(sale.name)}</b><p>{escape(without_money(sale.detail) if self.crew else sale.detail)}</p><div class="facts">{"".join(facts)}</div>'
-                      f'{finish}{take}{when}{edit}<details><summary>تحويل إلى شخص آخر</summary>{self.form("/site/quick", hidden + f"""<div class="row">{give}</div>""")}</details>{undo}</div>')
+                      f'{self.design_links(sale.key)}{finish}{self.design_add(sale.key, "/site/quick", hidden)}{take}{when}{edit}<details><summary>تحويل إلى شخص آخر</summary>{self.form("/site/quick", hidden + f"""<div class="row">{give}</div>""")}</details>{undo}</div>')
         return cards if back.startswith("money") else f'<div class="grid">{cards}</div>'
 
     def date_field(self, due):
@@ -583,7 +638,8 @@ class Site:
                                 f'<button name="stage" value="{step}" data-confirm="طلب {number}: {self.button(job, step)}؟{" " + self.warning(job) if step == "جاهز" else ""}">'
                                 f"{self.button(job, step)}</button>") + f'<a class="act" href="{path}">فتح</a>'
         give = self.transfer(job, back=True)
-        return (f'<div class="card"><a class="open" href="{path}">{inner}</a><div class="go">{actions}</div>'
+        upload = self.design_add(job.key, path, f'<input type="hidden" name="back" value="{self.back}">') if stage == "تصميم" else ""
+        return (f'<div class="card"><a class="open" href="{path}">{inner}</a>{self.design_links(job.key)}{upload}<div class="go">{actions}</div>'
                 + (f"<details><summary>تحويل إلى شخص آخر</summary>{give}</details>" if give else "") + edit + "</div>")
 
     def following(self, job):
@@ -845,6 +901,9 @@ class Site:
         if not opened and stage != CANCELLED:
             parts.append("<p>هذا الطلب مغلق.</p>" if free(job) else "<p>هذا الطلب مغلق: تم التسليم والدفع بالكامل.</p>")
         parts.append('<div class="box"><dl>' + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in facts) + "</dl></div>" + self.edit_box(job, editing))
+        files = self.design_links(job.key) + (self.design_add(job.key, path, unfolded=True) if opened else "")
+        if files:
+            parts.append(f'<div class="box"><h2>ملف التصميم</h2>{files}</div>')
         if opened and stage != DELIVERED and not frozen:
             buttons = "".join(
                 f'<button name="stage" value="{escape(name)}"{"" if index == 0 else " class=plain"}'
@@ -933,6 +992,8 @@ class Site:
                 text = "عُدّل الطلب — " + changes_text(changes) if changes else None
             elif entry.kind == "reschedule" and same_order(entry.detail, job):
                 text = f"موعد التسليم: {day_text(entry.due)}"
+            elif entry.kind == "design" and design_parts(entry)[0] == job.key:
+                text = f"رُفع ملف التصميم: {design_parts(entry)[2]}"
             elif entry.kind == "receipt" and money and re.match(rf"طلب رقم {order_number(job)}(?!\d)", entry.detail):
                 text = f"دفع الزبون {entry.amount:,} ₪"
             if text:
@@ -954,7 +1015,7 @@ class Site:
 <label>العربون، إن دُفع<input name="deposit" inputmode="numeric" value="{values.get("deposit", "")}"></label></div><br></div>
 <div class="row"><label>موعد التسليم<input type="date" name="due" value="{values.get("due", "")}"></label>
 <label id="call">هاتف الزبون<input name="phone" type="tel" dir="ltr" value="{values.get("phone", "")}"></label></div><br>
-<button>فتح الطلب</button>""") + '</div><p class="empty">يظهر الطلب مباشرة في الطلبات الجارية عند المصمم، وتصله رسالة واتساب بالتفاصيل. الزبون الجديد تصله رسالة ترحيب بأن العمل بدأ، إذا كتبت رقم هاتفه. التصليح يذهب مباشرة إلى التنفيذ، ولا يتغير حساب الزبون.</p>'
+{self.design_field(html.unescape(values.get("design", "")))}<button>فتح الطلب</button>""") + '</div><p class="empty">يظهر الطلب مباشرة في الطلبات الجارية عند المصمم، وتصله رسالة واتساب بالتفاصيل. الزبون الجديد تصله رسالة ترحيب بأن العمل بدأ، إذا كتبت رقم هاتفه. التصليح يذهب مباشرة إلى التنفيذ، ولا يتغير حساب الزبون.</p>'
         return self.page("طلب جديد", body, "/site/new")
 
     def stock_page(self, rows):
@@ -1109,7 +1170,7 @@ class Site:
 <label>اسم الزبون، ولازم إذا لم يدفع بعد<input name="name" maxlength="120" value="{values.get("name", "")}"></label>
 <label class="later">عند من الشغل الآن؟<select name="holder"><option value="">خلص الشغل</option>{holders}</select></label>
 <label class="later">متى سيدفع؟ إن عُرف<input type="date" name="promise" min="{self.today}" value="{values.get("promise", "")}"></label>
-<button>سجّل البيع</button>""")
+{self.design_field(html.unescape(values.get("design", "")), extra=' class="later"')}<button>سجّل البيع</button>""")
         sold = [sale for sale in self.view["sales"] if sale.day == day]
         spent = [entry for entry in self.view["expenses"] + self.view["returned"] if entry.day == day]
 

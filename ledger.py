@@ -60,6 +60,9 @@ NEW_CUSTOMER = re.compile(
 # Only customers registered from this day on get automatic messages.
 CUSTOMER_MESSAGES_FROM = "2026-12-27"
 
+DESIGNS_TITLE = "ربط التصاميم"
+
+
 class LedgerUnavailable(Exception):
     pass
 
@@ -144,6 +147,11 @@ def reminder_parts(entry):
     """A reminder is stored as "number | HH:MM | phone | text"; its day is the due date."""
     number, at, phone, text = entry.detail.split(" | ", 3)
     return int(number), at, phone, text
+
+
+def design_parts(entry):
+    """(key of the order or quick sale, id of the file in Google Drive, its name)"""
+    return tuple(entry.detail.split(" | ", 2))
 
 
 def deal_parts(entry):
@@ -409,6 +417,7 @@ def project(entries, normalize):
     memos = {}  # number -> (reminder, the day it was sent or nothing), until its owner crosses it out
     deal_holders = {}  # number -> the manager who follows that possible deal
     deals, last_deal = {}, 0  # number -> possible deal that waits for an answer; the highest number given so far
+    designs = {}  # key of an order or a quick sale -> its design files, the newest first
     editors = {}  # key of an order or a quick sale -> the entry that edited it last
     edits = {}  # key of the entry that edited an order -> (order key, [(what, before, now)])
     updates = {}  # order key -> day of the last change
@@ -561,6 +570,8 @@ def project(entries, normalize):
         if entry.kind == "reminder_off":
             reminders.pop(int(entry.detail), None)
             memos.pop(int(entry.detail), None)
+        if entry.kind == "design":
+            designs.setdefault(design_parts(entry)[0], []).insert(0, entry)
         if entry.kind == "deal_holder":
             number, _, person = entry.detail.partition(" | ")
             deal_holders[int(number)] = person
@@ -627,7 +638,7 @@ def project(entries, normalize):
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
     return dict(balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
-                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, deals=deals, last_deal=last_deal, deal_holders=deal_holders, reminders=reminders, last_reminder=last_reminder, memos=memos, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
+                phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, designs=designs, deals=deals, last_deal=last_deal, deal_holders=deal_holders, reminders=reminders, last_reminder=last_reminder, memos=memos, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
                 expenses=list(expenses.values()), returned=list(returned.values()), quiet=quiet, attendance=attendance, cash=counted + sum(moved.values()))
 
@@ -781,6 +792,8 @@ def describe(entry, result):
         number, text = task_parts(entry)
         return (f"شغل {number} خلص: {text}" if entry.kind == "task_done" else
                 f"أُضيف إلى قائمة الشغل — شغل {number}: {text}" + (f" — موعده {entry.due}" if entry.due else ""))
+    if entry.kind == "design":
+        return f"أُضيف ملف تصميم — {entry.name}: {design_parts(entry)[2]}"
     if entry.kind == "note":
         return f"حُفظت ملاحظة: {entry.name} — {entry.detail}"
     return f"سُجّل الزبون {name}."
@@ -974,6 +987,16 @@ class SheetLedger:
             ).execute().get("values", [])
             return [row for row in rows if len(row) == 5]
         except Exception as error:
+            raise LedgerUnavailable from error
+
+    def design_link(self):
+        """(address, secret) that the script in the shop's Google account wrote down, or None while it is not connected."""
+        try:
+            rows = self.values().get(spreadsheetId=self.spreadsheet_id, range=f"'{DESIGNS_TITLE}'!A1:A2").execute().get("values", [])
+            return tuple(str(row[0]).strip() for row in rows) if len(rows) == 2 and all(rows) else None
+        except Exception as error:
+            if getattr(getattr(error, "resp", None), "status", None) == 400:  # no such tab
+                return None
             raise LedgerUnavailable from error
 
     def append_chat(self, row):

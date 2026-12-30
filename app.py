@@ -18,8 +18,9 @@ from zoneinfo import ZoneInfo
 
 import board
 import assistant
+import designs
 from assistant import AssistantUnavailable, NoCredit, claude_client, respond
-from ledger import (reminder_parts, deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
+from ledger import (is_open, reminder_parts, deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
                     order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, edit_entries, approve_entries, can_approve, deal_holder, hand_deal, find_order, is_order_command, is_task_command,
@@ -49,6 +50,9 @@ OWN_SECONDS, OWN_MINUTES, OWN_TRIES = 8, 15, 4
 PAGE_REQUESTS = {"صفحة الطلبات", "رابط الطلبات", "صفحة الطلبات الجارية"}
 SITE_REQUESTS = {"الرابط", "رابط", "اين الرابط", "وين الرابط", "اين الموقع", "وين الموقع", "الموقع", "موقع", "رابط الموقع", "موقع الطلبات", "האתר", "אתר"}
 site_results = OrderedDict()  # what the last site changes said, shown once on the next page
+design_link = None  # how to reach the shop's Google Drive, once it is connected
+design_asked = float("-inf")  # when the sheet was last asked for it
+NOT_UPLOADED = "تعذّر ربط ملف التصميم. ارفعه من جديد."
 site_snapshot = None  # the last ledger read, shown while a WhatsApp message is being answered
 DEBT_LIST_REQUESTS = {"قائمة المديونين", "قائمة المدينين", "ارسل قائمة المديونين", "ارسل قائمة المدينين"}
 PAYABLE_REQUEST = re.compile(r"(?:^|\s)(?:شك|شيك|شكات|شيكات|دفعة|دفعات)\s+(.+)")
@@ -712,6 +716,37 @@ def site_link(phone):
             "لا ترسله لأحد، فمن يفتحه يدخل باسمك.")
 
 
+def find_design_link(ledger):
+    """Read once from the sheet; while it is missing, look again every few minutes. Needs message_lock."""
+    global design_link, design_asked
+    if design_link is None and time.monotonic() - design_asked > 60:
+        design_asked = time.monotonic()
+        try:
+            found = ledger.design_link()
+            design_link = found if found and designs.valid_link(*found) else None
+        except LedgerUnavailable:
+            pass
+
+
+def attach_design(form):
+    """Replace the id a browser sent with "id | name" after checking the file. Returns False if it cannot be used."""
+    if not form.get("design"):
+        return True
+    try:
+        file_id = form["design"].partition(" | ")[0]
+        if design_link is None:
+            raise designs.DesignsUnavailable
+        form["design"] = f"{file_id} | {designs.attach(design_link, file_id)}"
+        return True
+    except designs.DesignsUnavailable:
+        form["design"] = ""
+        return False
+
+
+def design_entry(key, day, about, design, source):
+    return Entry(key, day, "design", about.name, 0, f"{about.key} | {design}", "", source)
+
+
 def open_site(phone, nonce, csrf, flash=None, locked=False):
     """The pages as this person may see them, or None when the number has no access."""
     global site_snapshot
@@ -720,6 +755,7 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
     if locked or message_lock.acquire(timeout=3 if site_snapshot else -1):
         try:
             site_snapshot = ledger.read(), ledger.workers()
+            find_design_link(ledger)
         finally:
             if not locked:
                 message_lock.release()
@@ -741,6 +777,7 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
                       lambda source: person_name(source, staff), names, datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat(),
                       csrf, normalize_name, nonce, flash)
     site.me = phone
+    site.uploads = design_link is not None
     # Workers without a registered number are known by their name.
     known = [set(normalize_name(name).split()) for name in staff]
     site.hired = {next((number for name, number in staff.items() if set(normalize_name(name).split()) <= set(normalize_name(worker).split())),
@@ -756,6 +793,14 @@ def open_site(phone, nonce, csrf, flash=None, locked=False):
 def site_order_change(site, job, form, event_key, phone):
     """Save one change to an order through the same path as a WhatsApp message; return the reply."""
     ledger, number = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]), order_number(job)
+    if "design" in form:
+        if not form["design"]:
+            raise ValueError(NOT_UPLOADED)
+        if not is_open(job, site.view):
+            raise ValueError("هذا الطلب مغلق أو ملغي. لم يتغير شيء.")
+        if event_key not in site.view["results"]:
+            ledger.append(design_entry(event_key, site.today, job, form["design"], phone))
+        return "حُفظ ملف التصميم. يستطيع تنزيله كل من يرى هذا الطلب."
     if form.get("note"):
         if event_key not in site.view["results"]:
             ledger.append(Entry(event_key, site.today, "note", job.name, 0,
@@ -1072,6 +1117,11 @@ def site_quick(site, form, event_key, phone):
         sale, person, done = site.view["quick"].get(form.get("job"), (None, "", True))
         if sale is None or site.crew and (done or not site.is_me(person)):
             raise ValueError("هذا الشغل ليس عندك الآن.")
+        if "design" in form:
+            if not form["design"]:
+                raise ValueError(NOT_UPLOADED)
+            ledger.append(design_entry(event_key, site.today, sale, form["design"], phone))
+            return "حُفظ ملف التصميم. يستطيع تنزيله كل من يرى هذا الشغل."
         to = form.get("person", "")
         if to and to not in site.staff.values() or not to and done:
             raise ValueError("لم يُحدَّد أي تغيير.")
@@ -1198,6 +1248,11 @@ def site_change(phone, csrf, page, number, form):
         saved = next((entry for entry in sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"]).read() if entry.key == event_key), None)
         if page in {"stock", "memo"}:
             return True, reply, None, site
+        if saved and page in {"new", "sales"} and form.get("design") and saved.kind in {"order", "sale_due"}:
+            ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+            if event_key + "-design" not in {entry.key for entry in ledger.read()}:
+                ledger.append(design_entry(event_key + "-design", site.today, saved, form["design"], phone))
+            reply += "\nحُفظ معه ملف التصميم."
         if saved is None and page != "chat":
             return False, reply, number, site
         try:
@@ -1521,7 +1576,7 @@ class Handler(BaseHTTPRequestHandler):
             ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
             ("Referrer-Policy", "same-origin"), ("X-Robots-Tag", "noindex"),
             ("Content-Security-Policy", f"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
-                                        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+                                        "connect-src 'self' https://www.googleapis.com; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
         ):
             self.send_header(name, value)
         self.end_headers()
@@ -1679,6 +1734,9 @@ class Handler(BaseHTTPRequestHandler):
         if phone is None or not hmac.compare_digest(form.pop("csrf", "").encode(), csrf.encode()):
             self.send_error(403)
             return
+        if self.path == "/site/upload":
+            self.site_upload(phone, form)
+            return
         number = re.fullmatch(r"/site/order/([0-9]{1,6})", self.path)
         page = self.path.removeprefix("/site/")
         back = form.pop("back", None)
@@ -1687,11 +1745,14 @@ class Handler(BaseHTTPRequestHandler):
         if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "worker", "quick", "money", "deals", "stock", "memo"}:
             self.send_error(404)
             return
+        attached = attach_design(form)  # before the lock: Google may take seconds
         try:
             saved, text, order, site = site_change(
                 phone, csrf, page, int(number[1]) if number else None, form)
         except LedgerUnavailable:
             saved, text, order, site = False, "السجل غير متاح الآن. تحقق إن كان التغيير قد حُفظ قبل أن تعيده.", None, None
+        if saved and not attached:
+            text += "\nلكن ملف التصميم لم يُربط. افتح الطلب وارفعه من جديد."
         if not saved and page in {"new", "sales"} and site and not site.crew:
             # Keep what was typed, next to the reason.
             site.nonce, site.flash = secrets.token_urlsafe(16), (False, text)
@@ -1719,6 +1780,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         with message_lock:
             refresh_orders_page()
+
+    def site_upload(self, phone, form):
+        """Give a signed-in browser an address at Google that takes this one file."""
+        status, text = 503, ""
+        try:
+            if design_link is not None and open_site(phone, "", "") is not None:
+                text = designs.start(design_link, form.get("name", ""), form.get("size", ""), form.get("kind", ""), "https://" + self.headers.get("Host", ""))
+                status = 200
+        except ValueError as error:
+            status, text = 422, str(error)
+        except (designs.DesignsUnavailable, LedgerUnavailable):
+            pass
+        body = text.encode()
+        self.send_response(status)
+        for name, value in (("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store")):
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
 
     def daily(self):
         """Public on purpose: it can only send the fixed recipients their report, once a day."""

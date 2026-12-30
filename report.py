@@ -250,6 +250,7 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
             before, after, unit, spec = entry.detail.split(" | ", 3)
             updates.append(f"• المخزون — {entry.name}{f' ({spec})' if spec else ''}: " + (f"كان {before}، والآن {after} {unit}" if before else f"صنف جديد، {after} {unit}"))
     updates += [f"• {entry.name}: صفقة محتملة صارت عند {entry.detail.partition(' | ')[2]}" for entry in saved if entry.kind == "deal_holder"]
+    updates += [f"• {entry.name}: أُضيف ملف تصميم" for entry in saved if entry.kind == "design"]
     updates += [f"• {entry.name}: زبون جديد" for entry in saved if entry.kind == "customer"]
     updates += [f"• شغل {task_parts(entry)[0]}: {short(task_parts(entry)[1])} (أُضيف إلى القائمة)"
                 for entry in saved if entry.kind == "task"]
