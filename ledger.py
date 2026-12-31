@@ -297,15 +297,18 @@ def purse_total(view, phone):
     return sum(amount for _, amount in view["purses"].get(phone, {}).values())
 
 
+def purse_text(total):
+    """In words, because a minus sign moves around in Arabic text."""
+    return f"{total:,} ₪" if total >= 0 else f"بالسالب {-total:,} ₪"
+
+
 def purse_entry(key, day, what, about, amount, source, view):
     """Money that a collector paid out of what they hold: a worker's wage, a purchase for the stock, or something else."""
-    about, held = " ".join(about.replace("|", "/").split())[:300], purse_total(view, source)
+    about = " ".join(about.replace("|", "/").split())[:300]
     if source not in COLLECTORS:
         raise ValueError("هذا الخصم لمن يستلم الدفعات فقط.")
     if what not in {WAGE, STOCK_BUY, OTHER_COST} or len(about) < 2:
         raise ValueError("اكتب لمن القبضة." if what == WAGE else "اكتب على ماذا صُرف المبلغ.")
-    if amount > held:
-        raise ValueError(f"المسجّل معك {held:,} ₪ فقط. لم يُخصم شيء. إذا كان معك أكثر فصحّح المبلغ أولًا في صفحة «المال معي».")
     return Entry(key, day, "purse_out", about if what == WAGE else what, amount, f"{what} | {about}", "", source)
 
 
@@ -313,9 +316,6 @@ def not_taken_entry(key, day, paid, source, view):
     """The collector never got this payment: it leaves their money, and the customer owes it again."""
     if paid is None or paid.kind not in {"receipt", "sale", "sale_paid"}:
         raise ValueError("هذا المبلغ ليس في القائمة الآن.")
-    held = purse_total(view, source)
-    if paid.amount > held:
-        raise ValueError(f"المتبقي معك {held:,} ₪ فقط، لأن جزءًا من المال خُصم. ألغِ الخصم أولًا، ثم احذف هذا المبلغ.")
     if paid.kind != "receipt":
         return void_entry(key, day, replace(paid, kind="sale"), source)
     name = next((job.name for job in view["jobs"] if job.key in view["covers"].get(paid.key, (0, {}))[1]), paid.name)  # the name may have been edited since

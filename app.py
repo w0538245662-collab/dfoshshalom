@@ -21,7 +21,7 @@ import assistant
 import designs
 from assistant import AssistantUnavailable, NoCredit, claude_client, respond
 from ledger import (is_open, reminder_parts, deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
-                    COLLECTORS, purse_entry, purse_total, not_taken_entry, WAGE, order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
+                    COLLECTORS, purse_entry, purse_total, purse_text, not_taken_entry, WAGE, order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, RECEIVED, confirm_taken, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, edit_entries, approve_entries, can_approve, deal_holder, hand_deal, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
@@ -1114,7 +1114,7 @@ def site_purse(site, form, event_key, phone):
         ledger.append(entry)
     entries = ledger.read()
     view = project(entries, normalize_name)
-    return f"{describe(next(entry for entry in entries if entry.key == event_key), view['results'][event_key])} معك الآن {purse_total(view, phone):,} ₪."
+    return f"{describe(next(entry for entry in entries if entry.key == event_key), view['results'][event_key])} معك الآن: {purse_text(purse_total(view, phone))}."
 
 
 def site_payment_date(site, form, event_key, phone):

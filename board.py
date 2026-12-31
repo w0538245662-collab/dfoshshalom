@@ -15,7 +15,7 @@ from html import escape
 from urllib.parse import quote
 
 from orders import without_money
-from ledger import COLLECTORS, WAGE, STOCK_BUY, OTHER_COST, purse_total, collector_name, payment_text, design_parts, reminder_parts, deal_parts, same_order, changes_text, CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, attended_hours, ABSENT, away_text, FOR_GOOD, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
+from ledger import COLLECTORS, WAGE, STOCK_BUY, OTHER_COST, purse_total, purse_text, collector_name, payment_text, design_parts, reminder_parts, deal_parts, same_order, changes_text, CASH, CANCELLED, DELIVERED, JOB_STATUSES, LATER, QUICK, REPAIR, SHOP, describe, first_stage, former_customers, free, free_text, is_open, order_number, on_holiday, attended_hours, ABSENT, away_text, FOR_GOOD, order_work, sales_total, stage_text, task_parts, why_frozen, WHY_FROZEN
 
 # A personal link keeps working on any device. To cancel every link and login, change the prefix in digest().
 LOGIN_SECONDS = 10 * 365 * 24 * 3600
@@ -342,7 +342,7 @@ class Site:
         if self.manager:
             owing = sum(balance > 0 for _, balance in self.view["balances"].values()) + len(self.view["unpaid"]) + len(self.view["awaiting"])
             here = sum(day == self.today and not entry.detail.endswith(ABSENT) for (_, day), entry in self.view["attendance"].items())
-            notes |= {"/site/purse": f"{purse_total(self.view, self.me):,} ₪", "/site/approve": f"{len(self.to_approve())} للموافقة", "/site/closed": f"{len(self.finished())} طلب", "/site/stock": "الموجود والمستعمل", "/site/memo": f"{len(self.my_memos())} مكتوبة", "/site/deals": f"{len(self.view['deals'])} بانتظار الموافقة", "/site/mine": f"{sum(map(self.holds, jobs)) + len(self.my_deals())} عندك", "/site/money": f"{owing} للمتابعة",
+            notes |= {"/site/purse": purse_text(purse_total(self.view, self.me)), "/site/approve": f"{len(self.to_approve())} للموافقة", "/site/closed": f"{len(self.finished())} طلب", "/site/stock": "الموجود والمستعمل", "/site/memo": f"{len(self.my_memos())} مكتوبة", "/site/deals": f"{len(self.view['deals'])} بانتظار الموافقة", "/site/mine": f"{sum(map(self.holds, jobs)) + len(self.my_deals())} عندك", "/site/money": f"{owing} للمتابعة",
                       "/site/workers": f"حضر اليوم {here} من {len(self.hired)}",
                       "/site/today": f"{len({entry.key for entry in self.entries if entry.day == self.today and not entry.kind.startswith('reminder')})} تسجيل اليوم"}
         if not self.crew:
@@ -488,13 +488,14 @@ class Site:
                        for entry, _ in reversed(lines) if entry.kind == "purse_out")
         income, spent = sum(amount for _, amount in lines if amount > 0), -sum(amount for _, amount in lines if amount < 0)
         bank = sum(entry.amount for entry in self.view["wired"] if entry.day[:7] == self.today[:7])
-        others = "".join(f"<p>مع {escape(self.person(phone))}: <b>{purse_total(self.view, phone):,} ₪</b></p>" for phone in COLLECTORS if phone != self.me)
+        others = "".join(f"<p>مع {escape(self.person(phone))}: <b>{purse_text(purse_total(self.view, phone))}</b></p>" for phone in COLLECTORS if phone != self.me)
         amount = '<label>المبلغ بالشيكل<input name="amount" inputmode="numeric" required></label>'
         def spend(title, what, field):
             return f'<div class="box"><h2>{title}</h2>' + self.form("/site/purse", f'<input type="hidden" name="what" value="{what}"><div class="row">{field}{amount}<button>خصم</button></div>') + "</div>"
         workers = "".join(f"<option>{escape(name)}</option>" for name, _ in self.hired.values())
         return self.page("المال معي", (
-            f'<h1>معك الآن: {total:,} ₪</h1><p>استلمت {income:,} ₪، وخُصم منها {spent:,} ₪.</p>{others}'
+            f'<h1>معك الآن: {purse_text(total)}</h1><p>استلمت {income:,} ₪، وخُصم منها {spent:,} ₪.</p>'
+            + (f'<p class="late">دُفع {-total:,} ₪ أكثر مما استلمت. الدفعات القادمة تغطي هذا المبلغ أولًا.</p>' if total < 0 else "") + others
             + (f'<p class="empty">وصل هذا الشهر بالتحويل إلى البنك {bank:,} ₪، وهو غير محسوب هنا.</p>' if bank else "")
             + spend("قبضة عامل", WAGE, f'<label>العامل<select name="about" required><option value="">اختر الاسم</option>{workers}</select></label>')
             + spend("شراء للمخزون", STOCK_BUY, '<label>ماذا اشتريت؟<input name="about" required minlength="2" maxlength="200"></label>')
