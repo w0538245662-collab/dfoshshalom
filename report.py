@@ -186,7 +186,9 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     """What was recorded today and what is still open. Built from the ledger without Claude."""
     now, tomorrow = today.isoformat(), (today + timedelta(days=1)).isoformat()
     status, dues = view["statuses"], view["dues"]
-    saved = {entry.key: entry for entry in entries if entry.day == now}.values()
+    saved = {entry.key: entry for entry in entries if entry.day == now}
+    gone = {entry.detail.partition(" | ")[0] for entry in entries if entry.kind == "receipt_void"}
+    saved = [entry for key, entry in saved.items() if key not in gone]  # a payment that was not received is no income
 
     def short(text, size=160):
         text = " ".join(text.split())
@@ -236,6 +238,8 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     updates += [f"• {entry.name}: صُحّح الرصيد إلى {entry.amount:,} ₪" for entry in saved if entry.kind == "adjustment"]
     updates += [f"• {entry.name}: خلص الشغل السريع — {entry.detail.partition(' | ')[2]}" for entry in saved if entry.kind == "sale_done"]
     updates += [f"• {entry.name}: تأكّد استلام {entry.amount:,} ₪" for entry in saved if entry.kind == "received"]
+    updates += [f"• {entry.name}: طلب {entry.detail.split(' | ')[0]} " + ("انتقل إلى بانتظار الدفع" if entry.kind == "pay_later" else "رجع إلى انتظار الموافقة") for entry in saved if entry.kind in {"pay_later", "pay_review"}]
+    updates += [f"• {entry.name}: حُذفت دفعة {entry.amount:,} ₪ لم تُستلم" for entry in saved if entry.kind == "receipt_void"]
     updates += [f"• {entry.name}: لم يصل بعد {entry.amount:,} ₪ إلى مسؤول القبض" for entry in saved if entry.kind == "not_received"]
     updates += [f"• {entry.detail.replace(' | ', '، ')}: {entry.amount:,} ₪ من المال الذي مع {person(entry.source) or 'مسؤول القبض'}" for entry in saved
                 if entry.kind == "purse_out" and any(entry.key in lines for lines in view["purses"].values())]

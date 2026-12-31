@@ -309,6 +309,19 @@ def purse_entry(key, day, what, about, amount, source, view):
     return Entry(key, day, "purse_out", about if what == WAGE else what, amount, f"{what} | {about}", "", source)
 
 
+def not_taken_entry(key, day, paid, source, view):
+    """The collector never got this payment: it leaves their money, and the customer owes it again."""
+    if paid is None or paid.kind not in {"receipt", "sale", "sale_paid"}:
+        raise ValueError("هذا المبلغ ليس في القائمة الآن.")
+    held = purse_total(view, source)
+    if paid.amount > held:
+        raise ValueError(f"المتبقي معك {held:,} ₪ فقط، لأن جزءًا من المال خُصم. ألغِ الخصم أولًا، ثم احذف هذا المبلغ.")
+    if paid.kind != "receipt":
+        return void_entry(key, day, replace(paid, kind="sale"), source)
+    name = next((job.name for job in view["jobs"] if job.key in view["covers"].get(paid.key, (0, {}))[1]), paid.name)  # the name may have been edited since
+    return Entry(key, day, "receipt_void", name, paid.amount, f"{paid.key} | {paid.detail}", "", source)
+
+
 def payment_text(paid):
     """What a payment was for, and how it was paid."""
     return paid.detail.partition(" | ")[2] if paid.kind == "sale_paid" else paid.detail or "دفعة على الحساب"
@@ -476,8 +489,10 @@ def project(entries, normalize):
     quiet = {}  # phone -> who is on holiday: the last day, and the phone that gets the messages instead
     counted, moved = 0, {}  # the petty cash when it was last counted, and what went in or out since
     awaiting = {}  # key of a payment -> (the payment, the orders it paid), until the collector confirms having the money
+    later = {}  # order key -> the entry with which a collector moved it from their approval to the waiting-for-payment page
     missing = {}  # key of such a payment -> the entry with which the collector said that the money did not arrive
     purses, wired = {}, []  # collector -> {key: (entry, amount in or out)} since the last count; payments that went to the bank
+    covers = {}  # key of a customer's payment -> (what it took off the balance, {order key: what it took off that order})
     dues = {}  # order key -> unpaid part of its price; a customer's dues never exceed the balance
 
     def settle(name_key, balance):
@@ -507,6 +522,23 @@ def project(entries, normalize):
             for job in jobs if linked else ():
                 if order_number(job) == int(linked[1]) and normalize(job.name) == key:
                     dues[job.key] = max(0, dues[job.key] - entry.amount)
+        if entry.kind == "receipt_void" and entry.detail.partition(" | ")[0] in covers:
+            gone = entry.detail.partition(" | ")[0]
+            back, parts = covers.pop(gone)
+            for job in jobs:
+                if job.key not in parts:
+                    continue
+                if statuses[job.key] == CANCELLED:  # nothing is owed for a cancelled order
+                    back -= parts[job.key]
+                    continue
+                dues[job.key] = min(job.amount, dues[job.key] + parts[job.key])
+                if statuses[job.key] == DELIVERED:
+                    later[job.key] = entry
+            balance += back
+            receipts = [row for row in receipts if row.key != gone]
+            awaiting.pop(gone, None)
+            for lines in purses.values():
+                lines.pop(gone, None)
         if entry.kind in {"receipt", "historical_receipt"}:
             receipts.append(entry)
         if entry.kind == "check":
@@ -578,6 +610,13 @@ def project(entries, normalize):
                 frozen.pop(job.key, None)
                 if entry.kind == "frozen":
                     frozen[job.key] = entry
+        if entry.kind in {"pay_later", "pay_review"}:
+            job = next((job for job in jobs if job.kind == "order" and job.detail == entry.detail and normalize(job.name) == key), None)
+            if job:
+                updates[job.key] = entry.day
+                later.pop(job.key, None)
+                if entry.kind == "pay_later":
+                    later[job.key] = entry
         if entry.kind == "price":
             prices[key] = entry
         if entry.kind == "task":
@@ -637,8 +676,10 @@ def project(entries, normalize):
                 if entry.source not in COLLECTORS and entry.day >= CONFIRM_FROM:
                     awaiting[entry.key] = entry, []
                 sales[entry.key] = replace(entry, kind="sale", detail=detail)
-                if detail.endswith(" | كاش"):
-                    moved[entry.key] = entry.amount
+                if detail.endswith(" | كاش") and entry.day < CONFIRM_FROM:
+                    moved[entry.key] = entry.amount  # since that day it goes to the collector who receives it
+                if detail.endswith(" | كاش") and entry.day >= CONFIRM_FROM and entry.source in COLLECTORS:
+                    purses.setdefault(entry.source, {})[entry.key] = entry, entry.amount
         if entry.kind == "cash_out":
             expenses[entry.key], moved[entry.key] = entry, -entry.amount
         if entry.kind == "cash_main":
@@ -652,6 +693,8 @@ def project(entries, normalize):
             gone = entry.detail.partition(" | ")[0]
             for held in (sales, unpaid, quick, expenses, returned, moved, awaiting):
                 held.pop(gone, None)
+            for lines in purses.values():
+                lines.pop(gone, None)
             if gone in settled:  # only the payment was a mistake: the sale waits for its money again
                 waiting = settled.pop(gone)
                 unpaid[waiting.key] = waiting
@@ -662,9 +705,11 @@ def project(entries, normalize):
             updates.update({job.key: entry.day for job in jobs if normalize(job.name) == key})
         if entry.kind == "phone":
             phones[key] = entry.detail
-        if entry.kind in {"opening", "adjustment", "customer", "debt", "receipt", "check", "job", "order"} or touched:
+        if entry.kind in {"opening", "adjustment", "customer", "debt", "receipt", "receipt_void", "check", "job", "order"} or touched:
             balances[key] = (existing_name, balance)
             settle(key, balance)
+        if entry.kind == "receipt":
+            covers[entry.key] = previous - balance, {job_key: owed - dues[job_key] for job_key, owed in before.items() if dues[job_key] != owed}
         if entry.kind == "receipt" and entry.source not in COLLECTORS and entry.day >= CONFIRM_FROM:
             awaiting[entry.key] = entry, [job_key for job_key, owed in before.items() if dues[job_key] != owed]
         if entry.kind == "not_received" and entry.detail.partition(" | ")[0] in awaiting:
@@ -672,7 +717,13 @@ def project(entries, normalize):
         purse, got = purses.setdefault(entry.source, {}) if entry.source in COLLECTORS else {}, None
         if entry.kind == "received":
             paid, confirmed = awaiting.pop(entry.detail.partition(" | ")[0], (None, []))
-            got = paid.detail if paid and paid.kind == "receipt" else None  # a quick sale in cash is in the petty cash
+            if paid and (in_hand(paid.detail) if paid.kind == "receipt" else paid.detail.endswith(" | كاش")):
+                purse[paid.key] = paid, paid.amount  # under the payment's own key, so that taking the payment back takes it from here
+            elif paid and paid.kind == "receipt":
+                wired.append(paid)
+        if entry.kind == "purse_in" and entry.detail in moved and entry.detail in sales:  # from the petty cash to the collector
+            moved.pop(entry.detail)
+            purse[entry.detail] = sales[entry.detail], entry.amount
         if entry.kind == "receipt" and entry.source in COLLECTORS and entry.day >= CONFIRM_FROM:
             got = entry.detail
         if got is not None and in_hand(got):
@@ -711,7 +762,7 @@ def project(entries, normalize):
             else:
                 notes.append(f"الطلب {number} مدفوع بالكامل.")
         results[entry.key] = (existing_name, previous, balance, " ".join(notes))
-    return dict(purses=purses, wired=wired, awaiting=awaiting, missing=missing, held={job_key for _, covered in awaiting.values() for job_key in covered}, balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
+    return dict(purses=purses, wired=wired, awaiting=awaiting, missing=missing, later=later, covers=covers, held={job_key for _, covered in awaiting.values() for job_key in covered}, balances=balances, receipts=receipts, checks=checks, jobs=jobs, prices=prices,
                 results=results, statuses=statuses, history=history, dues=dues, promises=promises,
                 phones=phones, frozen=frozen, reasons=reasons, handlers=handlers, given=given, updates=updates, edits=edits, editors=editors, designs=designs, deals=deals, last_deal=last_deal, deal_holders=deal_holders, reminders=reminders, last_reminder=last_reminder, memos=memos, tasks=tasks, sales=list(sales.values()), unpaid=list(unpaid.values()),
                 quick={key: tuple(work) for key, work in quick.items() if key in unpaid or not work[2]},
@@ -842,11 +893,17 @@ def describe(entry, result):
         return f"استُلم ثمن بيع سريع — {work}: {amount:,} ₪ {method} — {entry.name}."
     if entry.kind == "received":
         return f"تأكّد استلام {amount:,} ₪ — {entry.name}.{note}"
+    if entry.kind in {"pay_later", "pay_review"}:
+        return f"طلب {entry.detail.partition(' | ')[0]} — {entry.name}: " + ("انتقل إلى «بانتظار الدفع». الباقي على الزبون لم يتغير." if entry.kind == "pay_later" else "رجع إلى «انتهت، بانتظار الموافقة».")
     if entry.kind == "not_received":
         return f"لم يصل بعد إلى مسؤول القبض: {amount:,} ₪ — {entry.name}. لم يُغلق شيء."
     if entry.kind == "purse_out":
         what, _, about = entry.detail.partition(" | ")
         return f"خُصم من المال الذي مع مسؤول القبض — {what}، {about}: {amount:,} ₪."
+    if entry.kind == "purse_in":
+        return f"انتقل من الصندوق الصغير إلى المال الذي مع مسؤول القبض — {entry.name}: {amount:,} ₪."
+    if entry.kind == "receipt_void":
+        return f"حُذفت دفعة لم تُستلم — {name}: {amount:,} ₪. رجع المبلغ على الزبون، والرصيد الآن {balance:,} ₪." + note
     if entry.kind == "purse_count":
         return f"صُحّح المبلغ الذي مع مسؤول القبض: {amount:,} ₪."
     if entry.kind == "purse_void":

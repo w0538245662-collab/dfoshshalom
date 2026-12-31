@@ -21,7 +21,7 @@ import assistant
 import designs
 from assistant import AssistantUnavailable, NoCredit, claude_client, respond
 from ledger import (is_open, reminder_parts, deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
-                    COLLECTORS, purse_entry, purse_total, WAGE, order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
+                    COLLECTORS, purse_entry, purse_total, not_taken_entry, WAGE, order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
 from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, RECEIVED, confirm_taken, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, edit_entries, approve_entries, can_approve, deal_holder, hand_deal, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
@@ -843,6 +843,14 @@ def site_order_change(site, job, form, event_key, phone):
         view = project(entries, normalize_name)
         why = view["reasons"].get(event_key, "")
         return describe(next(entry for entry in entries if entry.key == event_key), view["results"][event_key]) + (f" السبب: {why}." if why else "")
+    if form.get("later") in {"1", "0"}:
+        if event_key not in site.view["results"]:
+            if not site.collects() or site.view["statuses"][job.key] != DELIVERED or not site.view["dues"].get(job.key):
+                raise ValueError("النقل لطلب انتهى وبقي عليه مبلغ، ولمن يستلم الدفعات فقط. لم يتغير شيء.")
+            ledger.append(Entry(event_key, site.today, "pay_later" if form["later"] == "1" else "pay_review", job.name, 0, job.detail, "", phone))
+        entries = ledger.read()
+        view = project(entries, normalize_name)
+        return describe(next(entry for entry in entries if entry.key == event_key), view["results"][event_key])
     if form.get("stage") in board.STAGES:
         command = form["stage"]
     elif form.get("cancel") and site.manager:
@@ -1086,7 +1094,9 @@ def site_purse(site, form, event_key, phone):
         raise ValueError("هذه الصفحة لمن يستلم الدفعات فقط.")
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
     if event_key not in site.view["results"]:
-        if form.get("void"):
+        if form.get("nottaken"):
+            entry = not_taken_entry(event_key, site.today, site.view["purses"].get(phone, {}).get(form["nottaken"], (None,))[0], phone, site.view)
+        elif form.get("void"):
             line = site.view["purses"].get(phone, {}).get(form["void"], (None,))[0]
             if line is None or line.kind != "purse_out":
                 raise ValueError("هذا السطر ليس في القائمة الآن.")
