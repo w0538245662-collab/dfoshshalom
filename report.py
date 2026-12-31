@@ -130,10 +130,10 @@ def daily_report(ledger, view, today, payables, months, who):
     calls += [f"• {name} — {balance:,} ₪ — بلا موعد دفع" for balance, name in undated[:max(0, TOP - len(calls))]]
 
     followed = [f"• {order_label(job)} — {job.name} — عند {who(job)} — {status[job.key]}"
-                + (f" — الباقي {view['dues'][job.key]:,} ₪" if view["dues"].get(job.key) else "")
+                + (f" — الباقي {view['dues'][job.key]:,} ₪" if view["dues"].get(job.key) else " — دُفع، بانتظار تأكيد الاستلام" if job.key in view["held"] else "")
                 + f" — آخر تحديث {view['updates'].get(job.key, job.day)}"
                 for job in view["jobs"] if job.kind == "order" and status[job.key] != "تصميم"
-                and (pending(job, view) or view["dues"].get(job.key) and status[job.key] == DELIVERED)]
+                and (pending(job, view) or is_open(job, view) and status[job.key] == DELIVERED)]
     received = sum(row.amount for row in view["receipts"]
                    if row.kind == "receipt" and row.day >= (today - timedelta(days=1)).isoformat())
     received += sum(sale.amount for sale in view["sales"] if sale.day >= (today - timedelta(days=1)).isoformat())
@@ -235,6 +235,10 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     updates += [line + " (شيك مستلم)" for line in money("check")]
     updates += [f"• {entry.name}: صُحّح الرصيد إلى {entry.amount:,} ₪" for entry in saved if entry.kind == "adjustment"]
     updates += [f"• {entry.name}: خلص الشغل السريع — {entry.detail.partition(' | ')[2]}" for entry in saved if entry.kind == "sale_done"]
+    updates += [f"• {entry.name}: تأكّد استلام {entry.amount:,} ₪" for entry in saved if entry.kind == "received"]
+    updates += [f"• {entry.name}: لم يصل بعد {entry.amount:,} ₪ إلى مسؤول القبض" for entry in saved if entry.kind == "not_received"]
+    updates += [f"• {entry.detail.replace(' | ', '، ')}: {entry.amount:,} ₪ من المال الذي مع {person(entry.source) or 'مسؤول القبض'}" for entry in saved
+                if entry.kind == "purse_out" and any(entry.key in lines for lines in view["purses"].values())]
     updates += [f"• {entry.name}: موعد الدفع {entry.due}" for entry in saved if entry.kind in {"promise", "sale_date"}]
     updates += [f"• {entry.name}: موعد التسليم {entry.due}" for entry in saved if entry.kind == "reschedule"]
     updates += [f"• {entry.name}: طلب {entry.detail.split(' | ')[0]} " + ("جُمّد" if entry.kind == "frozen" else "رجع إلى العمل") for entry in saved if entry.kind in {"frozen", "unfrozen"}]
@@ -259,7 +263,7 @@ def evening_report(entries, view, today, who, person=lambda source: ""):
     waiting = [job for job in view["jobs"] if is_open(job, view)]
     still = [f"• {short(order_label(job))} — {job.name} — {stage_text(job, view)} — عند {who(job)}"
              + (f" — تسليم {job.due}" if job.due else "")
-             + (f" — الباقي {dues[job.key]:,} ₪" if dues.get(job.key) else "")
+             + (f" — الباقي {dues[job.key]:,} ₪" if dues.get(job.key) else " — دُفع، بانتظار تأكيد الاستلام" if job.key in view["held"] else "")
              + ("" if view["updates"].get(job.key, job.day) == now or job.key in view["frozen"] else " — بلا تحديث اليوم")
              for job in waiting]
     still += [f"• شغل {number}: {short(task_parts(task)[1])}" + (f" — موعده {task.due}" if task.due else "")
@@ -295,7 +299,7 @@ def orders_page(entries, view, today, who, normalize):
 
     def alert(job):
         if view["statuses"][job.key] == DELIVERED:
-            return "بانتظار الدفع"
+            return "بانتظار الدفع" if view["dues"].get(job.key) else "بانتظار تأكيد الاستلام"
         if job.key in view["frozen"]:
             return "مجمّد"
         if not job.due:

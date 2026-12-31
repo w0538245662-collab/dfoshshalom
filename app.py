@@ -21,8 +21,8 @@ import assistant
 import designs
 from assistant import AssistantUnavailable, NoCredit, claude_client, respond
 from ledger import (is_open, reminder_parts, deal_entry, free, order_work, CASH, CANCELLED, DELIVERED, LATER, ORDERS_SHEET_ID, SHOP, Entry, LedgerUnavailable, SheetLedger, describe, first_stage, former_customers, job_line, task_parts, open_jobs, order_entries,
-                    order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
-from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
+                    COLLECTORS, purse_entry, purse_total, WAGE, order_label, order_number, parse_amount, parse_command, parse_due, parse_new_customer, parse_phone, project, expense_entry, on_holiday, away_text, FOR_GOOD, attendance_entry, quick_entry, sale_date_entry, sale_edit_entry, sale_entry, sale_paid_entry, sales_total, void_entry)
+from orders import (ALLOWED_SENDERS, CHARGED, CLOSE, OWN_PAYMENT, PAID, PAY_DATE, PAYMENT, RECEIVED, confirm_taken, is_crew, DESIGN_DONE, N as ORDER_IN_TEXT, DESIGNER_ORDER, DESIGNER_QUESTION, PRODUCTION_PHONE, STATUS, STATUS_PATTERN, STATUS_WORDS, card, design_done,
                     daily_tasks, designer_names, designer_order, designer_reply, follow_up, freeze_entries, edit_entries, approve_entries, can_approve, deal_holder, hand_deal, find_order, is_order_command, is_task_command,
                     notices, order_reply, own_order, pending, responsible, staff_phones,
                     WORK_REQUESTS, task_reply, work_lines)
@@ -513,7 +513,7 @@ def designer_create(text, ledger, view, event_key, sender, today):
 
 def crew_answer(query, done, acting, ledger, view, staff, designers, event_key, sender, today):
     """Answer a worker who makes and installs signs, only about the orders handed to them and never about money."""
-    if any(pattern.fullmatch(query) for pattern in (PAID, PAY_DATE, PAYMENT, OWN_PAYMENT, CHARGED)):
+    if any(pattern.fullmatch(query) for pattern in (PAID, RECEIVED, PAY_DATE, PAYMENT, OWN_PAYMENT, CHARGED)):
         return "الدفع والأسعار عند المسؤولين فقط. عند انتهاء الشغل اكتب: طلب 5 خلص\nلتحديد موعد التسليم اكتب: طلب 5 تسليم 30/12/2026"
     if CLOSE.fullmatch(query):  # for a worker "closed" means the work is done
         query = f"طلب {CLOSE.fullmatch(query)[1]} تم التركيب"
@@ -621,7 +621,7 @@ def send_notices(event_key, api_key, account_id, ask=True):
     ledger = sheet_ledger(spreadsheet_id)
     entries = ledger.read()
     saved = [entry for entry in entries if entry.key == event_key or entry.key.startswith(event_key + "-")]
-    if not any(entry.kind in {"order", "status", "receipt", "handler", "sale_moved", "sale_done", "frozen", "unfrozen", "edited", "deal_holder"} for entry in saved):
+    if not any(entry.kind in {"order", "status", "receipt", "sale_paid", "not_received", "handler", "sale_moved", "sale_done", "frozen", "unfrozen", "edited", "deal_holder"} for entry in saved):
         return []
     designers = designer_names(ledger.workers(), normalize_name)
     view = project(entries, normalize_name)
@@ -630,7 +630,8 @@ def send_notices(event_key, api_key, account_id, ask=True):
     known = {normalize_name(entry.name) for entry in entries if entry not in saved and entry.kind in {
         "opening", "debt", "receipt", "historical_receipt", "check", "job", "order"}}
     known |= {normalize_name(entry.detail.split(" | ", 2)[1]) for entry in entries if entry.kind == "edited"}
-    for entry, phone, text, who in notices(saved, view, designers, normalize_name, known,
+    deposits = [entry for entry in entries if entry.key == event_key + "+deposit" and entry.key in view["awaiting"]]
+    for entry, phone, text, who in notices(saved + deposits, view, designers, normalize_name, known,
                                           former_customers(entries, normalize_name)):
         away = on_holiday(view, phone, today)
         if away:
@@ -645,7 +646,8 @@ def send_notices(event_key, api_key, account_id, ask=True):
             lines.append(f"لم تُرسل رسالة إلى {who}: رقمه غير مسجّل. اكتب: رقم | {name} | 05...")
             continue
         try:
-            sent = send_reply(api_key, account_id, phone[1:] + "@c.us", "notice-" + entry.key, text)
+            sent = send_reply(api_key, account_id, phone[1:] + "@c.us", "notice-" + entry.key + (
+                "-second" if entry.key in view["awaiting"] and phone == COLLECTORS[1] else ""), text)
         except HTTPError as error:
             if error.code in {409, 429} or error.code >= 500:
                 raise  # temporary: the redelivery tries again with the same idempotency key
@@ -852,7 +854,7 @@ def site_order_change(site, job, form, event_key, phone):
     elif re.fullmatch(r"\d{4}-\d\d-\d\d", form.get("promise", "")) and site.money(job):
         command = f"موعد {form['promise']}"
     elif form.get("close") and site.money(job):
-        command = "مغلق"
+        command = "مغلق" + (f" {form['method']}" if form.get("method") in {"كاش", "تحويل"} else "")
     elif form.get("handler") in site.staff.values():
         command = f"متابعة {form['handler']}"
     else:
@@ -1078,10 +1080,40 @@ def site_sale(site, form, event_key, phone):
     return f"{describe(saved, view['results'][event_key])}{total}\nفي الصندوق الصغير الآن: {view['cash']:,} ₪."
 
 
+def site_purse(site, form, event_key, phone):
+    """What a collector paid out of the money they hold, a correction of the amount, or taking back a wrong line."""
+    if not site.collects():
+        raise ValueError("هذه الصفحة لمن يستلم الدفعات فقط.")
+    ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
+    if event_key not in site.view["results"]:
+        if form.get("void"):
+            line = site.view["purses"].get(phone, {}).get(form["void"], (None,))[0]
+            if line is None or line.kind != "purse_out":
+                raise ValueError("هذا السطر ليس في القائمة الآن.")
+            entry = Entry(event_key, site.today, "purse_void", line.name, line.amount, f"{line.key} | {line.detail}", "", phone)
+        else:
+            text = re.sub(r"[,٬ ]", "", form.get("counted", form.get("amount", "")))
+            try:
+                amount = 0 if text == "0" and "counted" in form else parse_amount(text)
+            except ValueError:
+                raise ValueError("اكتب المبلغ رقمًا كاملًا بالشيكل، بدون أغورات.") from None
+            if form.get("what") == WAGE and form.get("about") not in {name for name, _ in site.hired.values()}:
+                raise ValueError("اختر العامل من القائمة.")
+            entry = (Entry(event_key, site.today, "purse_count", "المال مع مسؤول القبض", amount, "", "", phone) if "counted" in form else
+                     purse_entry(event_key, site.today, form.get("what", ""), form.get("about", ""), amount, phone, site.view))
+        ledger.append(entry)
+    entries = ledger.read()
+    view = project(entries, normalize_name)
+    return f"{describe(next(entry for entry in entries if entry.key == event_key), view['results'][event_key])} معك الآن {purse_total(view, phone):,} ₪."
+
+
 def site_payment_date(site, form, event_key, phone):
     """When a customer pays the balance or the price of a waiting quick sale, or a payment that arrived for the balance."""
     ledger = sheet_ledger(os.environ["PRINT_LEDGER_SHEET_ID"])
-    if event_key not in site.view["results"]:
+    answered = form.get("received") or form.get("missing")
+    if answered and event_key not in site.view["results"]:
+        ledger.append(confirm_taken(site.view["awaiting"].get(answered, (None,))[0], site.view, event_key, site.today, phone, "received" in form))
+    elif event_key not in site.view["results"]:
         sale = next((sale for sale in site.view["unpaid"] if sale.key == form.get("job")), None)
         name, balance = site.view["balances"].get(normalize_name(form.get("name", "")), ("", 0))
         if site.crew or sale is None and not (site.manager and balance and "job" not in form):
@@ -1237,6 +1269,8 @@ def site_change(phone, csrf, page, number, form):
                 reply = site_quiet(site, form, event_key, phone)
             elif page == "money":
                 reply = site_payment_date(site, form, event_key, phone)
+            elif page == "purse":
+                reply = site_purse(site, form, event_key, phone)
             elif page == "quick":
                 reply = site_quick(site, form, event_key, phone)
             elif page == "sales":
@@ -1686,6 +1720,12 @@ class Handler(BaseHTTPRequestHandler):
             html = site.sales_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,4}", query.get("d", "")) else 0, part=query.get("s", ""))
         elif url.path == "/site/money" and site.manager:
             html = site.money_page(query.get("s", ""))
+        elif url.path == "/site/approve" and site.collects():
+            html = site.approve_page()
+        elif url.path == "/site/purse" and site.collects():
+            html = site.purse_page()
+        elif url.path == "/site/closed" and site.manager:
+            html = site.finished_page(int(query["d"]) if re.fullmatch(r"[0-9]{1,3}", query.get("d", "")) else 0)
         elif url.path == "/site/deals" and site.manager:
             html = site.deals_page()
         elif url.path == "/site/stock" and site.manager:
@@ -1742,7 +1782,7 @@ class Handler(BaseHTTPRequestHandler):
         back = form.pop("back", None)
         if page == "task":
             back = back or "1"
-        if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "worker", "quick", "money", "deals", "stock", "memo"}:
+        if not number and page not in {"new", "chat", "task", "sales", "quiet", "attend", "worker", "quick", "money", "purse", "deals", "stock", "memo"}:
             self.send_error(404)
             return
         attached = attach_design(form)  # before the lock: Google may take seconds
@@ -1772,9 +1812,9 @@ class Handler(BaseHTTPRequestHandler):
         while len(site_results) > 50:
             site_results.popitem(last=False)
         self.send_response(303)
-        came = re.fullmatch(r"(1|mine|sales|money|workers)(?:-([a-z0-9]{1,8}))?", back or "")
+        came = re.fullmatch(r"(1|mine|sales|money|workers|approve)(?:-([a-z0-9]{1,8}))?", back or "")
         where = ("/site/chat" if page == "chat" else {"1": "/site"}.get(came[1], f"/site/{came[1]}") + (f"?s={came[2]}" if came[2] else "") if came else
-                 "/site" if back else f"/site/{page}" if page in {"sales", "money", "deals", "stock", "memo"} else f"/site/order/{order}" if order else "/site")
+                 "/site" if back else f"/site/{page}" if page in {"sales", "money", "purse", "deals", "stock", "memo"} else f"/site/order/{order}" if order else "/site")
         self.send_header("Location", f"{where}{'&' if '?' in where else '?'}m={shown}" + ("#end" if page == "chat" else ""))
         self.send_header("Content-Length", "0")
         self.end_headers()

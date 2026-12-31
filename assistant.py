@@ -12,8 +12,8 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
-from ledger import (reminder_parts, deal_entry, deal_parts, free, order_work, JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, away_text, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
-from orders import (ALLOWED_SENDERS, approve_entries, deal_holder, hand_deal, edit_entries, freeze_entries, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
+from ledger import (COLLECTORS, WAGE, STOCK_BUY, OTHER_COST, purse_entry, purse_total, payment_text, collector_name, reminder_parts, deal_entry, deal_parts, free, order_work, JOB_STATUSES, LATER, REPAIR, SHOP, Entry, describe, job_line, open_jobs, order_entries, parse_phone, project, expense_entry, on_holiday, away_text, quick_entry, sale_date_entry, sale_entry, sale_paid_entry, sales_total, task_parts)
+from orders import (ALLOWED_SENDERS, approve_entries, deal_holder, hand_deal, confirm_taken, edit_entries, freeze_entries, collection_list, designer_names, find_order, find_staff, pending, new_task, refusal, staff_phones,
                     task_numbers, transfer_entry)
 
 MODEL = "claude-opus-5-6"
@@ -26,7 +26,7 @@ KIND_NAMES = {
     "customer": "زبون جديد", "debt": "دين", "receipt": "مقبوض", "check": "شيك مستلم",
     "job": "شغل قديم بلا رقم", "order": "طلب (رقم | التفاصيل)", "price": "سعر", "note": "ملاحظة", "design": "ملف تصميم رُفع في الموقع (رمز الطلب | رمز الملف | اسم الملف)", "adjustment": "تصحيح رصيد", "status": "حالة شغل", "stock": "تعديل مخزون", "stock_edited": "تعديل اسم صنف في المخزون", "promise": "موعد دفع (التفاصيل: سبب التأخير)", "phone": "رقم هاتف",
     "task": "شغل بلا طلب (رقم | الوصف)", "task_done": "شغل بلا طلب خلص", "task_moved": "شغل صار بطاقة طلب", "handler": "تحويل طلب إلى مسؤول", "frozen": "تجميد طلب", "unfrozen": "إرجاع طلب مجمّد إلى العمل", "reschedule": "موعد تسليم جديد", "edited": "تعديل طلب (رقم | الزبون الآن | الشغل الآن؛ والمبلغ والتاريخ هما السعر والموعد بعد التعديل)",
-    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "sale_date": "موعد دفع بيع سريع", "deal": "صفقة محتملة (رقم | هاتف | العرض)", "deal_edited": "تعديل صفقة محتملة", "deal_holder": "المسؤول عن صفقة محتملة (رقم | الاسم)", "deal_approved": "موافقة على صفقة محتملة", "deal_dropped": "صفقة محتملة لم تتم", "sale_edited": "تعديل بيع سريع لم يُدفع بعد", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
+    "sale": "بيع سريع (ماذا بِيع | طريقة الدفع)", "sale_due": "بيع سريع لم يُدفع بعد", "sale_paid": "استلام ثمن بيع سريع", "received": "تأكيد أن مبلغ دفعة صار عند مسؤول القبض", "not_received": "مسؤول القبض لم يستلم مبلغ الدفعة بعد", "purse_out": "خصم من المال الذي مع مسؤول القبض (النوع | لمن أو ماذا)", "purse_count": "تصحيح المال الذي مع مسؤول القبض", "purse_void": "إلغاء خصم سُجّل بالخطأ", "sale_date": "موعد دفع بيع سريع", "deal": "صفقة محتملة (رقم | هاتف | العرض)", "deal_edited": "تعديل صفقة محتملة", "deal_holder": "المسؤول عن صفقة محتملة (رقم | الاسم)", "deal_approved": "موافقة على صفقة محتملة", "deal_dropped": "صفقة محتملة لم تتم", "sale_edited": "تعديل بيع سريع لم يُدفع بعد", "sale_moved": "تحويل شغل سريع", "sale_done": "شغل سريع خلص", "sale_void": "إلغاء بيع سريع سُجّل بالخطأ", "cash_out": "مصروف من الصندوق الصغير", "cash_void": "إلغاء مصروف سُجّل بالخطأ", "cash_count": "تصحيح مبلغ الصندوق الصغير", "cash_main": "نقل من الصندوق الصغير إلى الصندوق الرئيسي", "quiet": "إجازة: لا رسائل حتى التاريخ", "attended": "حضور عامل (من | إلى، أو حضر، أو لم يحضر؛ والتاريخ يوم العمل)", "hired": "عامل جديد",
     "historical_receipt": "مقبوض سابق (محسوب في الرصيد الافتتاحي)",
 }
 
@@ -53,6 +53,8 @@ RULES = """أنت مساعد «مطبعة السلام» على واتساب. ت
 - صفقة محتملة: عرض أو استفسار لم يُتفق عليه بعد، مثل «فلان سأل عن قارمة» أو «سجّل عرضًا لفلان». سجّله بـ save_deal، ولا تفتح له طلبًا ولا زبونًا ولا دينًا، ولا تسأل عن السعر إن لم يُذكر. عندما يقول المسؤول إن الصفقة تمت أو وافق عليها: approve_deal، فتصير طلبًا في التصميم؛ والسعر المتفق عليه لازم. إذا لم تتم: drop_deal. لجعلها في مسؤولية أحد المسؤولين حتى يتابعها ويوافق عليها: assign_deal، وتصل إليه رسالة. تعديل صفقة يكون من صفحة «صفقات محتملة» في الموقع.
 - لتصحيح معلومات طلب موجود (اسم الزبون أو الهاتف أو تفاصيل الشغل أو السعر) edit_order، ولا تفتح طلبًا جديدًا ولا تعدّل الرصيد: حساب الزبون يتغير وحده مع السعر. إذا قيل «أضف كذا» فاكتب التفاصيل كاملة: القديمة مع الإضافة.
 - إذا كانت الدفعة عن طلب محدد فضع رقمه في order_number، وطريقة الدفع إن ذُكرت (نقدا، تحويل بنكي) في detail. إذا كان على الزبون أكثر من طلب غير مدفوع ولم يتضح أيها المقصود فاسأل.
+- كل الدفعات تنتهي عند مسؤولي القبض المذكورين في البيانات. دفعة سجّلها غيرهم تبقى في قائمة «دفعات بانتظار تأكيد الاستلام»، ولا يُغلق طلبها حتى يؤكد أحدهم أن المبلغ عنده: عندما يقول أحدهم ذلك استعمل confirm_payment، ولا تسجّل مقبوضًا ثانيًا. ما يسجّلونه بأنفسهم لا يحتاج تأكيدًا.
+- إذا قال أحد مسؤولي القبض إنه دفع من المال الذي معه قبضة لعامل، أو اشترى موادّ للمخزون: spend_held_money. هذا غير الصندوق الصغير؛ إذا لم يتضح من أين دُفع فاسأل. شراء مواد لا يغيّر كمية المخزون: استعمل معه update_stock إذا ذُكرت الكمية.
 - المبالغ بالشيكل وبأعداد صحيحة. النقطة أو الفاصلة قبل ثلاثة أرقام فاصل آلاف: 22.400 تعني 22400. إذا كان المبلغ غامضًا أو فيه أغورات فاسأل قبل الحفظ.
 - إذا كان الاسم غير مسجّل، فلا تضع new_customer=true إلا إذا قال المسؤول إنه زبون جديد أو أكّد ذلك. غير ذلك اسأل أولًا.
 - «باقي عليه كذا» لزبون مسجّل يصف رصيده وليس دينًا إضافيًا. قارنه بالرصيد، وإذا اختلف فاسأل هل هو دين إضافي أم تصحيح.
@@ -107,6 +109,15 @@ TOOLS = [
         "price": {"type": "integer", "description": "سعر هذا البيع كما في القائمة"},
         "amount": {"type": "integer", "description": "المبلغ المستلم بالشيكل. أقل من السعر فقط إذا قيل إن الباقي خصم أو إن البيع أُغلق بهذا المبلغ؛ وإلا فاسأل"},
         "method": {"type": "string", "enum": ["كاش", "تحويل"], "description": "كاش إذا لم تُذكر الطريقة"},
+    }),
+    tool("confirm_payment", "يؤكد أن مبلغ دفعة سجّلها شخص آخر صار عند أحد مسؤولي القبض. متاح لهم وحدهم.", {
+        "name": {**TEXT, "description": "اسم الزبون كما في قائمة الدفعات بانتظار تأكيد الاستلام"},
+        "amount": {"type": "integer", "description": "المبلغ كما في القائمة"},
+    }),
+    tool("spend_held_money", "يخصم مبلغًا من المال الذي مع المرسل من دفعات الزبائن. متاح لمسؤولي القبض وحدهم.", {
+        "what": {"type": "string", "enum": [WAGE, STOCK_BUY, OTHER_COST]},
+        "about": {**TEXT, "description": "مع قبضة عامل: اسم العامل كما هو مسجّل. وإلا: ماذا اشتُري أو على ماذا صُرف"},
+        "amount": {"type": "integer", "description": "المبلغ بالشيكل"},
     }),
     tool("record_expense", "يسجّل مبلغًا صُرف من الصندوق الصغير لحاجات المكتب.", {
         "reason": {**TEXT, "description": "لماذا صُرف باختصار، أو نص فارغ مع to_main"},
@@ -368,6 +379,27 @@ class Session:
             raise ValueError("لا يوجد بيع سريع بهذا الاسم والسعر بانتظار الدفع. لم يُحفظ شيء."
                              + (f" المسجّل: {', '.join(str(sale.amount) for sale in found)} شيكل." if found else ""))
         return self.write(sale_paid_entry(key, self.day, exact[0], check_amount(amount), method, self.sender))
+
+    def confirm_payment(self, name, amount):
+        view, key = project(self.ledger.read(), self.normalize), self.key("received", self.normalize(name), amount)
+        if key in view["results"]:
+            return self.saved_rows(view, key)
+        found = [paid for paid, _ in view["awaiting"].values() if self.normalize(paid.name) == self.normalize(name) and paid.amount == amount]
+        if len(found) > 1:
+            raise ValueError("توجد أكثر من دفعة بهذا الاسم والمبلغ. التأكيد يكون من صفحة «بانتظار الدفع» في الموقع. لم يُحفظ شيء.")
+        return self.write(confirm_taken(found[0] if found else None, view, key, self.day, self.sender))
+
+    def spend_held_money(self, what, about, amount):
+        view, key = project(self.ledger.read(), self.normalize), self.key("purse", what, self.normalize(about), amount)
+        if key in view["results"]:
+            return self.saved_rows(view, key)
+        if what == WAGE:
+            names = [name for name, _ in self.ledger.workers()]
+            found = [name for name in names if self.normalize(name) == self.normalize(about)] or self.match(self.normalize(about), names)
+            if len(found) != 1:
+                raise ValueError(f"لم أحدد العامل. المسجّلون: {'، '.join(names)}. لم يُحفظ شيء.")
+            about = found[0]
+        return self.write(purse_entry(key, self.day, what, about, check_amount(amount), self.sender, view))
 
     def person(self, view, person):
         staff = staff_phones(view, designer_names(self.ledger.workers(), self.normalize), self.normalize)
@@ -806,7 +838,7 @@ class Session:
         return self.write(entry)
 
     def run(self, block):
-        handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "collect_sale": self.collect_sale, "update_quick_job": self.update_quick_job, "record_expense": self.record_expense, "set_balance": self.set_balance,
+        handlers = {"save_record": self.save_record, "record_sale": self.record_sale, "collect_sale": self.collect_sale, "confirm_payment": self.confirm_payment, "spend_held_money": self.spend_held_money, "update_quick_job": self.update_quick_job, "record_expense": self.record_expense, "set_balance": self.set_balance,
                     "set_job_status": self.set_job_status, "transfer_order": self.transfer_order, "freeze_order": self.freeze_order, "edit_order": self.edit_order, "save_deal": self.save_deal, "approve_deal": self.approve_deal, "drop_deal": self.drop_deal, "assign_deal": self.assign_deal,
                     "set_delivery_date": self.set_delivery_date, "open_order": self.open_order, "open_free_order": self.open_free_order,
                     "set_payment_date": self.set_payment_date, "save_phone": self.save_phone,
@@ -841,6 +873,10 @@ def snapshot(ledger, entries, view, now, payables, sender=""):
         f"الموجود الآن في الصندوق الصغير بالشيكل: {view['cash']}",
         "بيع سريع لم يُدفع بعد (غير محسوب في الديون ولا في المبيعات) — الاسم | الشغل | المبلغ | موعد الدفع:\n" + table(
             (sale.name, sale.detail, sale.amount, sale.due) for sale in view["unpaid"]),
+        f"دفعات بانتظار تأكيد الاستلام من {collector_name(view['phones'])} — الاسم | المبلغ | عن ماذا | تاريخ الدفع:\n" + table(
+            (paid.name, paid.amount, payment_text(paid), paid.day) for paid, _ in view["awaiting"].values()),
+        "المال الذي مع مسؤولي القبض من دفعات الزبائن نقدًا، بعد الخصم — الاسم | المبلغ:\n" + table(
+            (next((name for name, number in view["phones"].items() if number == phone), phone), purse_total(view, phone)) for phone in COLLECTORS),
         "الشغل السريع المفتوح — الاسم | الشغل | المبلغ | أين هو:\n" + table(
             (sale.name, sale.detail, sale.amount, "خلص، بانتظار الدفع" if done else f"عند {person}") for sale, person, done in view["quick"].values()),
         f"{heading} — التاريخ | النوع | الاسم | المبلغ | التفاصيل | التسليم:\n" + table(
